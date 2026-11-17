@@ -1,0 +1,23 @@
+dsh-memory-plugin-myfish-fork
+==============================
+
+Controlled fork of the OpenViking DSH memory plugin, created for the DSH-my-fish R4 batch
+(r4-20261117T153042Z-07d5b005). Workspace-local, owner-only, never distributed.
+
+Upstream
+--------
+Repository: https://github.com/volcengine/OpenViking
+Locked commit: 22ea8c7b34602fddc8b6194fea361f8ed0e79e7c
+Leaf path: examples/dsh-memory-plugin
+Package: @openviking/dsh-memory-plugin@0.5.24 (npm tarball sha256 b752c2a4c74d18c532878b784256439414114bf973b0aba7b6ec39cc337ca36a,
+provenance-validated in .verification/evidence/provenance.log)
+Leaf verification: byte-identical to the locally installed production plugin
+(~/.dsh/profiles/web/node_modules/@openviking/dsh-memory-plugin, diff -rq clean).
+
+License
+-------
+examples/ subtree license: Apache-2.0 (examples/LICENSE at the locked commit, sha256
+081a54b68d890cdbcfdfb97b79f32504b4ed320f52d5f8abdae806e5cbee2ad6; included here as LICENSE).
+The repository-root LICENSE is AGPL-3.0 and governs the OpenViking server, not this examples
+subtree; it is recorded here because the R4 batch may also exercise a self-hosted test server.
+The npm package.json "license": "Apache-2.0" field is consistent with examples/LICENSE.
