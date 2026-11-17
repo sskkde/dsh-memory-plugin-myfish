@@ -5,18 +5,45 @@ import { mountOpenVikingMcp } from "./mcp.mjs";
 import { OpenVikingRuntime } from "./runtime.mjs";
 import { mountOpenVikingSkills } from "./skills.mjs";
 import { guardVikingUri, noticeVikingUri } from "./uri-guard.mjs";
+// DSH-my-fish R4 fork delta: the myfish Broker/capture/revocation layer (dormant without `input.myFish`).
+import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view.mjs";
+import { createCaptureDedup, isCanonicalCapture, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
 
 export const name = "openviking-memory";
 export const inject = ["agents", "sessions", "tools"];
 
 export function apply(ctx, input = {}) {
   const config = resolveConfig(input);
-  const client = new OpenVikingClient(config);
+  // R4 W1: without `input.myFish` the fork is byte-equivalent to upstream 0.5.24 — no broker, no gating.
+  const myFish = input.myFish ?? null;
+  // Canonical-capture composition: the host supplies the authority predicates
+  // (trusted inbound markers + Outbox sent receipts); the fork adds the closed
+  // shape check, one-capture-per-event dedup and delivery-metadata reduction.
+  const dedup = myFish ? createCaptureDedup() : null;
+  const authorizeCapture = myFish
+    ? (query) => {
+        const { event, payload } = query;
+        if (event !== undefined) {
+          if (!isCanonicalCapture(event, myFish.authority ?? {})) return false;
+          const key = `${query.sessionId}::${event?.id ?? event?.data?.id ?? ""}`;
+          if (dedup.seen(key)) return false;
+          return true;
+        }
+        // Payload-only layer (direct addMessage): dedup on the serialized body; never canonicalize drafts here.
+        if (!payload || typeof payload !== "object") return false;
+        const key = `payload::${query.sessionId}::${JSON.stringify(payload)}`;
+        return !dedup.seen(key);
+      }
+    : undefined;
+  const broker = myFish ? createMyFishBroker({ policy: myFish.policy ?? {}, denyList: myFish.denyList ?? null,
+    authorizeCapture, now: myFish.now }) : null;
+  const innerClient = new OpenVikingClient(config);
+  const client = broker ? createBrokerClient(broker, innerClient) : innerClient;
   const runtime = new OpenVikingRuntime(client, config, ctx.logger, cwd => (
     // Rebuild from the host input, not the config already merged for boot's cwd.
     // The shared loader preserves host/env precedence over workspace peers.
     resolveConfig(input, process.env, cwd).effectivePeer
-  ));
+  ), broker, { reduceToDeliveryMetadata });
   const skipMemory = session => (
     config.skipSubagentSessions && session?.header?.origin === "subagent"
   );
@@ -108,7 +135,10 @@ export function apply(ctx, input = {}) {
   // Mounted last, and deliberately not awaited: the bridge's apply blocks on
   // its first tools/list, so a server that accepts the connection but never
   // answers would otherwise hold up every registration above it.
-  mountOpenVikingMcp(ctx, config);
+  // R4 W1: under the broker the MCP bridge (a separate credentialed subprocess
+  // that bypasses the in-process client) mounts only when the broker explicitly
+  // allows it — fail-closed default is off.
+  if (broker === null || broker.allowsMcp()) mountOpenVikingMcp(ctx, config);
   mountOpenVikingSkills(ctx);
 }
 

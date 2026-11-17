@@ -18,11 +18,14 @@ import {
 import { deriveDshSessionId } from "./session-id.mjs";
 
 export class OpenVikingRuntime {
-  constructor(client, config, logger = console, resolveSessionPeer = null) {
+  constructor(client, config, logger = console, resolveSessionPeer = null, broker = null, hooks = {}) {
     this.client = client;
     this.config = config;
     this.logger = logger;
     this.resolveSessionPeer = resolveSessionPeer;
+    // DSH-my-fish R4 fork delta: the myfish broker gates capture/replay (null = upstream behavior).
+    this.broker = broker;
+    this.hooks = hooks;
     this.states = new Map();
     this.drainTimer = null;
     this.drainRunning = false;
@@ -150,8 +153,17 @@ export class OpenVikingRuntime {
   capture(session, event) {
     const state = this.stateFor(session);
     if (!isCaptureEnabled(state.config)) return;
-    const payload = captureEvent(event, state.config, state.toolNames);
+    let payload = captureEvent(event, state.config, state.toolNames);
     if (!payload) return;
+    // R4 W1: the canonical-capture gate runs BEFORE any queueing — a non-canonical
+    // or duplicate event never reaches the pending queue or the provider. Files
+    // and other non-text parts are reduced to delivery metadata here.
+    if (this.broker) {
+      if (!this.broker.authorizeCapture({ event, payload, sessionId: state.ovSessionId })) return;
+      if (typeof this.hooks.reduceToDeliveryMetadata === "function") {
+        payload = this.hooks.reduceToDeliveryMetadata(payload);
+      }
+    }
     this.enqueueWrite(state, async () => {
       if (state.hasPendingWrites) {
         await this.enqueuePendingMessage(state, payload);

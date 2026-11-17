@@ -1,0 +1,199 @@
+/**
+ * myfish Broker/AccessView layer (R4 详案 W1, 接口契约 §9.1). DSH-my-fish R4 fork delta.
+ *
+ * Every OpenViking entry (search, content read, fs list, skills, status, session
+ * ensure/metadata, capture write, commit, health, pending-queue replay) passes
+ * through this layer BEFORE the provider call: an opaque short-lived AccessView
+ * is opened per operation and denied views never reach the wire. Without a
+ * broker the plugin behaves byte-identically to upstream 0.5.24 (the layer is
+ * dormant), which is what the plain isolated assemblies of earlier waves run.
+ *
+ * Fail-closed rules: unknown ops/paths are denied; views expire; the deny list
+ * (source tombstones, see revocation.mjs) blocks reads and writes for the
+ * affected scope before any request; per-op call/byte budgets are enforced
+ * before the request, not reconciled afterwards. No response body is retained.
+ */
+
+export const VIEW_TTL_MS = 30_000;
+
+/** The operation each wire entry maps to. `unknown` is denied by default. */
+export function operationOfCall(kind, path, method = "GET") {
+  if (kind === "health") return "health";
+  if (kind === "session.ensure") return "session.ensure";
+  if (kind === "session.metadata") return "session.metadata";
+  if (kind === "capture.write") return "capture.write";
+  if (kind === "commit") return "commit";
+  if (kind === "fetch") {
+    if (typeof path !== "string") return "unknown";
+    // The pending-queue replay drives addMessage/commit through fetchJSON: same ops as the direct methods.
+    const sessionMessage = /^\/api\/v1\/sessions\/[^/]+\/messages$/u.exec(path);
+    if (sessionMessage !== null) return method === "POST" ? "capture.write" : "unknown";
+    const sessionCommit = /^\/api\/v1\/sessions\/[^/]+\/commit$/u.exec(path);
+    if (sessionCommit !== null) return method === "POST" ? "commit" : "unknown";
+    const sessionOne = /^\/api\/v1\/sessions\/[^/]+$/u.exec(path);
+    if (sessionOne !== null) return method === "GET" ? "session.metadata" : "unknown";
+    if (path === "/api/v1/sessions") return method === "POST" ? "session.ensure" : "unknown";
+    if (path.startsWith("/api/v1/search/")) return "search";
+    if (path.startsWith("/api/v1/content/read")) return "read";
+    if (path.startsWith("/api/v1/fs/ls")) return "list";
+    if (path.startsWith("/api/v1/skills")) return "skills";
+    if (path.startsWith("/api/v1/system/status")) return "status";
+    return "unknown";
+  }
+  return "unknown";
+}
+
+/**
+ * The broker: single owner of view issuance, pre-flight budgets and the deny
+ * list. The isolated R4 host constructs it with its own authority inputs; the
+ * myfish layer never trusts a caller-supplied "already authorized" flag.
+ */
+export function createMyFishBroker(options = {}) {
+  const policy = options.policy ?? {};
+  const allowed = policy.allowedOps instanceof Set ? policy.allowedOps : new Set(policy.allowedOps ?? [
+    "health", "session.ensure", "session.metadata", "status", "skills", "read", "list", "search", "capture.write", "commit",
+  ]);
+  const maxCallsPerOp = { ...(policy.maxCallsPerOp ?? {}) };
+  const maxBytesPerOp = { ...(policy.maxBytesPerOp ?? {}) };
+  const meters = new Map();
+  const now = options.now ?? (() => Date.now());
+  const views = new Map();
+  let viewSeq = 0;
+  // Deny list injected from revocation.mjs (durable tombstones; see below).
+  const deny = options.denyList ?? null;
+
+  const meterOf = (op) => {
+    let meter = meters.get(op);
+    if (!meter) meters.set(op, (meter = { calls: 0, bytes: 0, denied: 0 }));
+    return meter;
+  };
+
+  const overBudget = (op, bytes) => {
+    const meter = meterOf(op);
+    const callCap = maxCallsPerOp[op];
+    const byteCap = maxBytesPerOp[op];
+    if (Number.isFinite(callCap) && meter.calls >= callCap) return "calls";
+    if (Number.isFinite(byteCap) && meter.bytes + bytes > byteCap) return "bytes";
+    return null;
+  };
+
+  return {
+    /** Opens an opaque view or refuses. A refused view produces `null` — never a passthrough. */
+    openView({ op, path, subject = "unknown", purpose = "unspecified", audience = "unauthorized", bytes = 0 }) {
+      if (!allowed.has(op) || op === "unknown") {
+        meterOf(op === "unknown" ? "unknown" : op).denied++;
+        return null;
+      }
+      const deniedBy = deny?.blocked?.({ op, subject, audience });
+      if (deniedBy) {
+        meterOf(op).denied++;
+        return null;
+      }
+      const budget = overBudget(op, bytes);
+      if (budget !== null) {
+        meterOf(op).denied++;
+        return null;
+      }
+      const view = {
+        id: `view-${++viewSeq}`,
+        op,
+        path,
+        subject,
+        purpose,
+        audience,
+        issued_at_ms: now(),
+        expires_at_ms: now() + VIEW_TTL_MS,
+        bytes,
+      };
+      views.set(view.id, view);
+      return Object.freeze({ ...view });
+    },
+
+    /** Whether a capture authority was configured (without one, direct addMessage keeps upstream semantics). */
+    hasCapturePolicy: options.authorizeCapture !== undefined,
+
+    /** Confirms the view is still live right now (used immediately before the wire call). */
+    useView(view) {
+      if (!view || !views.has(view.id)) return false;
+      if (now() > view.expires_at_ms) {
+        views.delete(view.id);
+        return false;
+      }
+      const meter = meterOf(view.op);
+      meter.calls++;
+      meter.bytes += view.bytes || 0;
+      views.delete(view.id);
+      return true;
+    },
+
+    /** The runtime's capture gate (see capture.mjs): canonical capture only, dedup inside. */
+    authorizeCapture: options.authorizeCapture ?? (() => false),
+
+    /** Whether the broker-gated assembly may mount the MCP bridge at all (fail-closed default: no). */
+    allowsMcp: () => policy.allowMcp === true,
+
+    meters() {
+      const out = {};
+      for (const [op, meter] of meters) out[op] = { ...meter };
+      return out;
+    },
+
+    /** Wire-facing deny check for direct client methods (addMessage/commit carry the session subject). */
+    blocked: (query) => deny?.blocked?.(query) ?? false,
+  };
+}
+
+/**
+ * Wraps the upstream OpenVikingClient: every method opens a view first and only
+ * calls the inner client when the broker confirms the view. Denied entries
+ * return the same shaped failure the HTTP layer would (ok:false, code) — the
+ * runtime treats them like any other provider refusal, never a silent success.
+ */
+export function createBrokerClient(broker, inner) {
+  const refuse = (code) => ({ ok: false, status: 0, error: { code, message: `myfish broker denied: ${code}` } });
+  const guard = (kind, path, bytes, extra = {}, method = "GET") => {
+    const view = broker.openView({ op: operationOfCall(kind, path, method), path, bytes, ...extra });
+    if (!view) return null;
+    if (!broker.useView(view)) return null;
+    return view;
+  };
+  return {
+    get connected() { return inner.connected; },
+    config: inner.config,
+    async healthResult() {
+      if (!guard("health", "/health")) return refuse("MYFISH_VIEW_DENIED");
+      return inner.healthResult();
+    },
+    async ensureSessionResult(sessionId, actorPeerId) {
+      if (!guard("session.ensure", "/api/v1/sessions", 0, { subject: sessionId })) return refuse("MYFISH_VIEW_DENIED");
+      return inner.ensureSessionResult(sessionId, actorPeerId);
+    },
+    async getSession(sessionId, actorPeerId) {
+      if (!guard("session.metadata", `/api/v1/sessions/${sessionId}`, 0, { subject: sessionId })) return refuse("MYFISH_VIEW_DENIED");
+      return inner.getSession(sessionId, actorPeerId);
+    },
+    async addMessage(sessionId, payload, actorPeerId) {
+      const bytes = Buffer.byteLength(JSON.stringify(payload ?? {}), "utf8");
+      // Capture policy first — but only when the host configured one; without it the
+      // upstream direct-write semantics are preserved (the runtime gate is the R4 path).
+      if (broker.hasCapturePolicy && !broker.authorizeCapture({ payload, sessionId })) return refuse("MYFISH_CAPTURE_NOT_CANONICAL");
+      if (!guard("capture.write", `/api/v1/sessions/${sessionId}/messages`, bytes, { subject: sessionId }, "POST")) return refuse("MYFISH_VIEW_DENIED");
+      return inner.addMessage(sessionId, payload, actorPeerId);
+    },
+    async commitSession(sessionId, actorPeerId, options) {
+      if (!guard("commit", `/api/v1/sessions/${sessionId}/commit`, 0, { subject: sessionId }, "POST")) return refuse("MYFISH_VIEW_DENIED");
+      return inner.commitSession(sessionId, actorPeerId, options);
+    },
+    async fetchJSON(path, init, options) {
+      const body = typeof init?.body === "string" ? init.body : "";
+      const method = typeof init?.method === "string" ? init.method : "GET";
+      const subject = options?.actorPeerId ?? "unknown";
+      // Restore gate: a replayed/committed payload citing a denied source never reaches the wire.
+      if (broker.blocked({ op: operationOfCall("fetch", path, method), subject, body })) return refuse("MYFISH_RESTORE_DENIED");
+      if (!guard("fetch", path, Buffer.byteLength(body, "utf8"), { subject, audience: options?.audience }, method)) {
+        return refuse("MYFISH_VIEW_DENIED");
+      }
+      return inner.fetchJSON(path, init, options);
+    },
+  };
+}
