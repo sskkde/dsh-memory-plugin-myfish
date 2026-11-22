@@ -9,6 +9,7 @@ import { guardVikingUri, noticeVikingUri } from "./uri-guard.mjs";
 import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view.mjs";
 import { canonicalCapturePayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
 import { resolveMyFishActivation } from "./src/myfish/activation.mjs";
+import { sentDecisionFromAuthority } from "./src/myfish/sent-decision.mjs";
 
 export const name = "openviking-memory";
 export const inject = ["agents", "sessions", "tools"];
@@ -59,8 +60,12 @@ export function apply(ctx, input = {}) {
     if (authority !== null && typeof authority?.canonicalSent === "function") {
       try {
         const decision = authority.canonicalSent(event, context);
-        if (decision?.ok === true) return "sent";
-        return decision?.code === "RECEIPT_NOT_SENT" ? "pending" : "denied";
+        // rev5 (D1): the mapping is closed and exported (`sentDecisionFromAuthority`) so the dropped-vs-pending
+        // distinction is testable without the host-only plugin deps. `SENT_DROPPED` — a binding whose Outbox intent
+        // was durably dropped — is denied and never queued again; before the authority distinguished dropped from
+        // pending, a stale dropped notice at the head of the pending queue returned the retryable refusal and
+        // `replayPending` broke behind it forever.
+        return sentDecisionFromAuthority(decision);
       } catch {
         return "denied";
       }
