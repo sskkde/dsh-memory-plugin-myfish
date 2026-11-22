@@ -18,8 +18,18 @@ export function apply(ctx, input = {}) {
   // R4 W1: without `input.myFish` the fork is byte-equivalent to upstream 0.5.24 — no broker, no gating.
   const activation = resolveMyFishActivation(input, ctx);
   const myFish = activation.active ? input.myFish : null;
-  if (activation.active && activation.reason !== null) {
-    ctx.logger?.warn?.("openviking-memory: myfish activation failed closed (%s); memory operations are denied", activation.reason);
+  // Z1-B timing delta: a missing authority is not a permanent latch. The apply-time snapshot only decides the startup
+  // log; the broker gate and the capture closures below re-resolve the authority per call, so a late-arriving
+  // `myFishMemoryAuthority` promotes the plugin from health/status to full operation without a re-apply or restart.
+  if (activation.active) {
+    const detail = activation.authorityReady
+      ? "memory broker fully active"
+      : `fail-closed floor: only health/status until the authority is provided${activation.reason !== null ? ` (${activation.reason})` : ""}`;
+    ctx.logger?.[activation.authorityReady ? "info" : "warn"]?.(
+      "openviking-memory: myfish activation authority=%s; %s",
+      activation.authorityReady ? "ready" : "missing",
+      detail,
+    );
   }
   if (activation.ledger !== null) {
     // The durable deny ledger is the OV-side authority for forget/restore; the SA Router keeps its own policy epoch.
@@ -30,7 +40,7 @@ export function apply(ctx, input = {}) {
   // R4 §6.2: the Router registers a durable binding per delivered real inbound and per assistant final. The canonical
   // payload replaces the Router-generated prompt with the verbatim user text; the provider never stores the wrapper.
   const canonicalInboundPayload = (event) => {
-    const authority = activation.authority;
+    const authority = activation.resolveAuthority?.() ?? null;
     if (authority === null || typeof authority?.capturePayload !== "function") return null;
     try {
       const canonical = authority.capturePayload(event);
@@ -45,7 +55,7 @@ export function apply(ctx, input = {}) {
    * else — drafts, unbound messages, failed/unknown sends — is denied and never queued.
    */
   const sentDecision = (event, context = {}) => {
-    const authority = activation.authority;
+    const authority = activation.resolveAuthority?.() ?? null;
     if (authority !== null && typeof authority?.canonicalSent === "function") {
       try {
         const decision = authority.canonicalSent(event, context);
@@ -56,8 +66,8 @@ export function apply(ctx, input = {}) {
       }
     }
     if (myFish?.authority?.isConfirmedSent?.(event) === true
-      || activation.authority?.isConfirmedSent?.(event) === true
-      || sentReceiptMatches(activation.authority, event)) return "sent";
+      || activation.resolveAuthority?.()?.isConfirmedSent?.(event) === true
+      || sentReceiptMatches(activation.resolveAuthority?.() ?? null, event)) return "sent";
     return "denied";
   };
   const captureAuthority = {
@@ -69,45 +79,48 @@ export function apply(ctx, input = {}) {
     sentDecision,
   };
   const dedup = myFish ? createCaptureDedup() : null;
-  const authorizeCapture = myFish
-    ? (query) => {
-        const { event, payload } = query;
-        if (event !== undefined) {
-          const decision = classifyCapture(event, captureAuthority, { sessionId: query.dshSessionId ?? null });
-          if (decision === "pending") return "defer";
-          if (decision === "denied") return false;
-          const key = `${query.sessionId}::${captureEventId(event)}`;
-          return !dedup.seen(key);
-        }
-        // Payload-only layer (direct addMessage, after the runtime's event gate): dedup on the serialized body.
-        if (!payload || typeof payload !== "object") return false;
-        const key = `payload::${query.sessionId}::${JSON.stringify(payload)}`;
+  /**
+   * Re-check a deferred assistant capture on pending-queue replay; provenance is stripped before the wire.
+   * Gated on live readiness: while the authority is missing the replay denies (nothing can have been deferred by an
+   * absent authority anyway — `authorizeCapture` returns false, not "defer", on that path).
+   */
+  const captureReplay = ({ payload, sessionId }) => {
+    if (!activation.isReady()) return "deny";
+    const messageId = payload?.myfish_capture?.message_id;
+    if (typeof messageId !== "string" || messageId === "") return "deny";
+    const decision = sentDecision(
+      { type: "assistant/message", data: { message: { id: messageId, role: "assistant" } } },
+      { sessionId: payload?.myfish_capture?.dsh_session_id ?? null, replay: true },
+    );
+    if (decision === "sent") {
+      dedup?.seen(`${sessionId}::${messageId}`);
+      return "allow";
+    }
+    return decision === "pending" ? "pending" : "deny";
+  };
+  const broker = myFish ? createMyFishBroker({
+    // The live gate re-resolves the authority per `has`, so a late-arriving `myFishMemoryAuthority` expands the
+    // broker's allowed ops without re-applying. Its contents mirror the host policy (or the broker defaults).
+    policy: { ...(myFish.policy ?? {}), allowedOps: activation.allowedOpsGate },
+    denyList: activation.ledger ?? myFish.denyList ?? null,
+    authorizeCapture: (query) => {
+      if (!activation.isReady()) return false;
+      const { event, payload } = query;
+      if (event !== undefined) {
+        const decision = classifyCapture(event, captureAuthority, { sessionId: query.dshSessionId ?? null });
+        if (decision === "pending") return "defer";
+        if (decision === "denied") return false;
+        const key = `${query.sessionId}::${captureEventId(event)}`;
         return !dedup.seen(key);
       }
-    : undefined;
-  /** Re-check a deferred assistant capture on pending-queue replay; provenance is stripped before the wire. */
-  const captureReplay = activation.brokerAllowedOps === null
-    ? ({ payload, sessionId }) => {
-        const messageId = payload?.myfish_capture?.message_id;
-        if (typeof messageId !== "string" || messageId === "") return "deny";
-        const decision = sentDecision(
-          { type: "assistant/message", data: { message: { id: messageId, role: "assistant" } } },
-          { sessionId: payload?.myfish_capture?.dsh_session_id ?? null, replay: true },
-        );
-        if (decision === "sent") {
-          dedup?.seen(`${sessionId}::${messageId}`);
-          return "allow";
-        }
-        return decision === "pending" ? "pending" : "deny";
-      }
-    : () => "deny";
-  const broker = myFish ? createMyFishBroker({
-    policy: activation.brokerAllowedOps === null ? (myFish.policy ?? {}) : { ...(myFish.policy ?? {}), allowedOps: activation.brokerAllowedOps },
-    denyList: activation.ledger ?? myFish.denyList ?? null,
-    authorizeCapture: activation.brokerAllowedOps === null ? authorizeCapture : () => false,
-    capturePayload: activation.brokerAllowedOps === null
-      ? (query) => canonicalCapturePayload(query.payload, canonicalInboundPayload(query.event))
-      : () => null,
+      // Payload-only layer (direct addMessage, after the runtime's event gate): dedup on the serialized body.
+      if (!payload || typeof payload !== "object") return false;
+      const key = `payload::${query.sessionId}::${JSON.stringify(payload)}`;
+      return !dedup.seen(key);
+    },
+    capturePayload: (query) => activation.isReady()
+      ? canonicalCapturePayload(query.payload, canonicalInboundPayload(query.event))
+      : null,
     captureReplay,
     now: myFish.now,
   }) : null;

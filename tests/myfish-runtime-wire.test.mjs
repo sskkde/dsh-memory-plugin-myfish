@@ -68,6 +68,57 @@ test("the host-provided myFishMemoryAuthority service is discovered through ctx.
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("a late-arriving myFishMemoryAuthority expands the fail-closed gate without re-applying", () => {
+  const dir = mkdtempSync(join(tmpdir(), "myfish-wire-"));
+  let provided;
+  const ctx = { get: (name) => name === "myFishMemoryAuthority" ? provided : undefined };
+  const resolved = resolveMyFishActivation({ myFish: { stateDir: dir } }, ctx);
+  // Apply-time: the SA has not registered the authority yet — fail-closed floor, not a permanent latch.
+  assert.equal(resolved.reason, "AUTHORITY_MISSING");
+  assert.equal(resolved.authorityReady, false);
+  assert.deepEqual(resolved.brokerAllowedOps, ["health", "status"]);
+  assert.equal(resolved.isReady(), false);
+  // A broker built on the live gate (as index.mjs does) denies memory ops and admits only health/status.
+  const broker = createMyFishBroker({ policy: { allowedOps: resolved.allowedOpsGate }, denyList: resolved.ledger });
+  assert.equal(broker.openView({ op: "search", path: "/api/v1/search/q" }), null);
+  assert.equal(broker.openView({ op: "capture.write", path: "/api/v1/sessions/s/messages" }), null);
+  assert.equal(broker.openView({ op: "read", path: "/api/v1/content/read?uri=viking://x" }), null);
+  assert.ok(broker.openView({ op: "health", path: "/health" }) !== null);
+  assert.ok(broker.openView({ op: "status", path: "/api/v1/system/status" }) !== null);
+  // The authority arrives later — no re-apply, no restart: the same broker now admits the full op set.
+  provided = authority();
+  assert.equal(resolved.resolveAuthority(), provided);
+  assert.equal(resolved.isReady(), true);
+  assert.ok(broker.openView({ op: "search", path: "/api/v1/search/q" }) !== null);
+  assert.ok(broker.openView({ op: "capture.write", path: "/api/v1/sessions/s/messages" }) !== null);
+  assert.ok(broker.openView({ op: "read", path: "/api/v1/content/read?uri=viking://x" }) !== null);
+  // The lazy authority resolver feeds the capture closures too.
+  assert.equal(resolved.resolveAuthority().currentOwner().owner_id, "10001");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("the ready gate never grants an op the host policy excluded", () => {
+  const dir = mkdtempSync(join(tmpdir(), "myfish-wire-"));
+  const resolved = resolveMyFishActivation({
+    myFish: { authorityService: authority(), stateDir: dir, policy: { allowedOps: ["health", "status", "search"] } },
+  }, undefined);
+  assert.equal(resolved.isReady(), true);
+  for (const op of ["health", "status", "search"]) assert.equal(resolved.allowedOpsGate.has(op), true);
+  for (const op of ["capture.write", "commit", "read", "unknown"]) assert.equal(resolved.allowedOpsGate.has(op), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("the gate's ready-state op set matches the broker's built-in default allow list", () => {
+  const dir = mkdtempSync(join(tmpdir(), "myfish-wire-"));
+  const resolved = resolveMyFishActivation({ myFish: { authorityService: authority(), stateDir: dir } }, undefined);
+  const viaDefault = createMyFishBroker({ policy: {} });
+  for (const op of ["health", "session.ensure", "session.metadata", "status", "skills", "read", "list", "search", "capture.write", "commit"]) {
+    assert.equal(resolved.allowedOpsGate.has(op), viaDefault.openView({ op, path: "/x" }) !== null, `op ${op}`);
+  }
+  assert.equal(resolved.allowedOpsGate.has("unknown"), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("the broker gates every entry through the authority-backed policy and the durable deny ledger", async () => {
   const dir = mkdtempSync(join(tmpdir(), "myfish-wire-"));
   const resolved = resolveMyFishActivation({ myFish: { authorityService: authority(), stateDir: dir } }, undefined);
