@@ -129,6 +129,18 @@ export function createMyFishBroker(options = {}) {
     /** The runtime's capture gate (see capture.mjs): canonical capture only, dedup inside. */
     authorizeCapture: options.authorizeCapture ?? (() => false),
 
+    /**
+     * Returns the payload the provider may store for an admitted event (the canonical raw text), or null to keep the
+     * captured payload. The broker never authors content: the host authority supplies the verbatim inbound.
+     */
+    capturePayload: options.capturePayload ?? (() => null),
+
+    /**
+     * Re-checks a deferred capture during pending-queue replay: `allow` (strip provenance and write), `pending` (keep
+     * the item queued, retryable) or `deny` (drop it). Never authorizes a write the authority has not confirmed.
+     */
+    captureReplay: options.captureReplay ?? (() => "deny"),
+
     /** Whether the broker-gated assembly may mount the MCP bridge at all (fail-closed default: no). */
     allowsMcp: () => policy.allowMcp === true,
 
@@ -151,6 +163,8 @@ export function createMyFishBroker(options = {}) {
  */
 export function createBrokerClient(broker, inner) {
   const refuse = (code) => ({ ok: false, status: 0, error: { code, message: `myfish broker denied: ${code}` } });
+  // Status 0 is the queue's retryable class: the item stays pending and is re-checked later, unlike a closed denial.
+  const refuseRetryable = (code) => ({ ok: false, status: 0, retryable: true, error: { code, message: `myfish broker deferred: ${code}`, details: { retryable: true } } });
   const guard = (kind, path, bytes, extra = {}, method = "GET") => {
     const view = broker.openView({ op: operationOfCall(kind, path, method), path, bytes, ...extra });
     if (!view) return null;
@@ -174,9 +188,14 @@ export function createBrokerClient(broker, inner) {
     },
     async addMessage(sessionId, payload, actorPeerId) {
       const bytes = Buffer.byteLength(JSON.stringify(payload ?? {}), "utf8");
+      // Durable deny FIRST: a payload citing a tombstoned source never reaches the capture gate or the wire, even on the
+      // direct path that skips the runtime's event gate.
+      if (broker.blocked({ op: "capture.write", subject: sessionId, body: typeof payload === "object" ? JSON.stringify(payload) : String(payload ?? "") })) {
+        return refuse("MYFISH_RESTORE_DENIED");
+      }
       // Capture policy first — but only when the host configured one; without it the
       // upstream direct-write semantics are preserved (the runtime gate is the R4 path).
-      if (broker.hasCapturePolicy && !broker.authorizeCapture({ payload, sessionId })) return refuse("MYFISH_CAPTURE_NOT_CANONICAL");
+      if (broker.hasCapturePolicy && broker.authorizeCapture({ payload, sessionId }) !== true) return refuse("MYFISH_CAPTURE_NOT_CANONICAL");
       if (!guard("capture.write", `/api/v1/sessions/${sessionId}/messages`, bytes, { subject: sessionId }, "POST")) return refuse("MYFISH_VIEW_DENIED");
       return inner.addMessage(sessionId, payload, actorPeerId);
     },
@@ -185,15 +204,32 @@ export function createBrokerClient(broker, inner) {
       return inner.commitSession(sessionId, actorPeerId, options);
     },
     async fetchJSON(path, init, options) {
-      const body = typeof init?.body === "string" ? init.body : "";
+      let nextInit = init;
+      let body = typeof init?.body === "string" ? init.body : "";
       const method = typeof init?.method === "string" ? init.method : "GET";
       const subject = options?.actorPeerId ?? "unknown";
+      // Deferred assistant capture: the pending queue replays the payload through this path. Re-check the authority
+      // (the Outbox receipt may have become `sent` since the event), strip the internal provenance, and only then guard
+      // and forward. A still-pending item returns a retryable refusal so the queue keeps it instead of dropping or
+      // writing it early.
+      if (body !== "") {
+        let parsed;
+        try { parsed = JSON.parse(body); } catch { parsed = undefined; }
+        if (parsed && typeof parsed === "object" && parsed.myfish_capture) {
+          const decision = broker.captureReplay({ payload: parsed, sessionId: subject });
+          if (decision === "pending") return refuseRetryable("MYFISH_CAPTURE_PENDING");
+          if (decision !== "allow") return { ok: false, status: 403, error: { code: "MYFISH_CAPTURE_NOT_CANONICAL", message: "myfish broker denied: MYFISH_CAPTURE_NOT_CANONICAL" } };
+          const { myfish_capture: _provenance, ...rest } = parsed;
+          body = JSON.stringify(rest);
+          nextInit = { ...(init ?? {}), body };
+        }
+      }
       // Restore gate: a replayed/committed payload citing a denied source never reaches the wire.
       if (broker.blocked({ op: operationOfCall("fetch", path, method), subject, body })) return refuse("MYFISH_RESTORE_DENIED");
       if (!guard("fetch", path, Buffer.byteLength(body, "utf8"), { subject, audience: options?.audience }, method)) {
         return refuse("MYFISH_VIEW_DENIED");
       }
-      return inner.fetchJSON(path, init, options);
+      return inner.fetchJSON(path, nextInit, options);
     },
   };
 }

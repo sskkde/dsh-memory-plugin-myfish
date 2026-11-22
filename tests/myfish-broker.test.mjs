@@ -111,7 +111,9 @@ test("the deny list blocks capture.write/commit by payload body and session life
   const client = createBrokerClient(broker, inner);
   const blockedWrite = await client.addMessage("s-denied-source", { role: "user", content: "hi" }, "peer");
   assert.equal(blockedWrite.ok, false);
-  assert.equal(blockedWrite.error.code, "MYFISH_VIEW_DENIED");
+  // R5 delta: the direct addMessage path now checks the durable deny list FIRST (body + subject) and reports the more
+  // specific restore-denied code; either way no view opens and the inner client is never called.
+  assert.equal(blockedWrite.error.code, "MYFISH_RESTORE_DENIED");
   const blockedReplay = await client.fetchJSON("/api/v1/sessions/s1/messages", {
     method: "POST", body: JSON.stringify({ role: "user", content: "cite denied-source please" }),
   });

@@ -1,4 +1,5 @@
 import { isCaptureEnabled } from "./shared/capture-utils.mjs";
+import { captureEventId } from "./src/myfish/capture.mjs";
 import { buildProfileBlock } from "./shared/profile-inject.mjs";
 import { buildRecallBlock, isRecallEnabled } from "./shared/recall-core.mjs";
 import {
@@ -159,7 +160,28 @@ export class OpenVikingRuntime {
     // or duplicate event never reaches the pending queue or the provider. Files
     // and other non-text parts are reduced to delivery metadata here.
     if (this.broker) {
-      if (!this.broker.authorizeCapture({ event, payload, sessionId: state.ovSessionId })) return;
+      const decision = this.broker.authorizeCapture({ event, payload, sessionId: state.ovSessionId, dshSessionId: state.dshSessionId });
+      if (decision === "defer") {
+        // Assistant final whose Outbox receipt is not confirmed yet. Keep it in the pending queue with its DSH message
+        // id; the replay gate re-reads the authority and only a durable `sent` receipt lets it reach the provider.
+        const messageId = captureEventId(event);
+        if (typeof messageId === "string" && messageId !== "") {
+          const reduced = typeof this.hooks.reduceToDeliveryMetadata === "function"
+            ? this.hooks.reduceToDeliveryMetadata(payload)
+            : payload;
+          const marked = { ...reduced, myfish_capture: { message_id: messageId, dsh_session_id: state.dshSessionId } };
+          this.enqueueWrite(state, () => this.enqueuePendingMessage(state, marked));
+          this.scheduleDeferredReplay(state);
+        }
+        return;
+      }
+      if (decision !== true) return;
+      // Canonical payload substitution: an admitted event may be stored as its verbatim inbound text, never as the
+      // Router's prompt wrapper. A null answer keeps the captured payload unchanged.
+      const canonical = typeof this.broker.capturePayload === "function"
+        ? this.broker.capturePayload({ event, payload, sessionId: state.ovSessionId })
+        : null;
+      if (canonical && typeof canonical === "object") payload = canonical;
       if (typeof this.hooks.reduceToDeliveryMetadata === "function") {
         payload = this.hooks.reduceToDeliveryMetadata(payload);
       }
@@ -248,6 +270,10 @@ export class OpenVikingRuntime {
       try {
         await state.writes;
       } finally {
+        if (state.deferredTimer) {
+          clearTimeout(state.deferredTimer);
+          state.deferredTimer = null;
+        }
         if (this.states.get(session.id) === state) this.states.delete(session.id);
       }
     })();
@@ -258,6 +284,29 @@ export class OpenVikingRuntime {
     await Promise.all([...this.states.values()].map(state => this.dispose({
       id: state.dshSessionId,
     })));
+  }
+
+  /**
+   * One bounded, unref'd retry shortly after a deferral: the Dialogue turn usually hands the final text to the Outbox
+   * within milliseconds, so a single 2s replay attempt turns `pending` into `sent` without polling forever. If the
+   * receipt is still not confirmed, the item simply stays queued for the normal session-start/drainer replay.
+   */
+  scheduleDeferredReplay(state) {
+    if (state.deferredTimer) return;
+    const parsed = parseInt(process.env.OPENVIKING_DEFERRED_REPLAY_MS || "", 10);
+    const delayMs = Number.isFinite(parsed) && parsed >= 0 ? parsed : 2000;
+    const timer = setTimeout(() => {
+      state.deferredTimer = null;
+      if (state.disposing) return;
+      this.replayPendingQueue({ consumeRetries: false })
+        .then(() => this.refreshPendingState(state))
+        .catch(error => this.log("deferred_replay_error", {
+          sessionId: state.ovSessionId,
+          error: error instanceof Error ? error.message : String(error),
+        }));
+    }, delayMs);
+    timer.unref?.();
+    state.deferredTimer = timer;
   }
 
   enqueueWrite(state, operation) {

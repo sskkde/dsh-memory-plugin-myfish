@@ -16,9 +16,19 @@
 
 const DEDUP_MAX = 4096;
 
+/**
+ * The DSH message id of one session event. User messages carry it on `data`; assistant messages carry the message
+ * itself on `data.message`, so the id lives one level deeper. A missing id must never collapse two messages into one
+ * dedup key.
+ */
+export function captureEventId(event) {
+  const data = event?.data;
+  return String(data?.message?.id ?? data?.id ?? event?.id ?? "");
+}
+
 /** Stable capture key: one source event contributes at most one canonical capture. */
 export function captureKey(sessionId, event) {
-  const id = event?.id ?? event?.data?.id ?? "";
+  const id = captureEventId(event);
   const type = typeof event?.type === "string" ? event.type : "unknown";
   return `${sessionId}::${type}::${id}`;
 }
@@ -68,6 +78,44 @@ export function isCanonicalCapture(event, authority = {}) {
     return authority.isConfirmedSent?.(event) === true;
   }
   return false;
+}
+
+/**
+ * Replaces a captured payload's text with the authority's verbatim inbound text. The Router prompt wrapper (role
+ * instruction, sender id) never becomes memory: only the real user text plus the delivered metadata is stored.
+ * Returns null when the authority supplied no canonical text, so the caller keeps its own payload.
+ */
+export function canonicalCapturePayload(payload, canonical) {
+  if (!canonical || typeof canonical !== "object" || typeof canonical.text !== "string" || canonical.text === "") return null;
+  const next = { ...(payload && typeof payload === "object" ? payload : {}), role: "user", parts: [{ type: "text", text: canonical.text }] };
+  delete next.content;
+  return next;
+}
+
+/**
+ * Classifies one session event for the broker gate:
+ *   - `inbound`  — a real user input with a live canonical inbound binding (capture now);
+ *   - `sent`     — an assistant final whose Outbox intent is durably `sent` (capture now);
+ *   - `pending`  — an assistant final bound to an intent whose receipt is not `sent` yet; the runtime may defer it
+ *                  to the pending queue and re-check on replay, never write it before confirmation;
+ *   - `denied`   — everything else (drafts, worker logs, synthetic, unbound messages).
+ * The authority supplies the facts; this function only applies the closed shape and the tri-state rule.
+ */
+export function classifyCapture(event, authority = {}, context = {}) {
+  if (!event || typeof event !== "object") return "denied";
+  const data = event.data;
+  if (!data || typeof data !== "object") return "denied";
+  // Assistant events nest the message under `data.message`; user events carry it on `data`.
+  const role = data?.message?.role ?? data.role;
+  if (role === "assistant") {
+    if (typeof authority.sentDecision === "function") {
+      const decision = authority.sentDecision(event, context);
+      if (decision === "sent" || decision === "pending") return decision;
+      return "denied";
+    }
+    return authority.isConfirmedSent?.(event) === true ? "sent" : "denied";
+  }
+  return isCanonicalCapture(event, authority) ? "inbound" : "denied";
 }
 
 /** Reduces a canonical payload to text parts; everything else becomes delivery metadata only. */

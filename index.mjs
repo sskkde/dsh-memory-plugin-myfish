@@ -7,7 +7,8 @@ import { mountOpenVikingSkills } from "./skills.mjs";
 import { guardVikingUri, noticeVikingUri } from "./uri-guard.mjs";
 // DSH-my-fish R4 fork delta: the myfish Broker/capture/revocation layer (dormant without `input.myFish`).
 import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view.mjs";
-import { createCaptureDedup, isCanonicalCapture, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
+import { canonicalCapturePayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
+import { resolveMyFishActivation } from "./src/myfish/activation.mjs";
 
 export const name = "openviking-memory";
 export const inject = ["agents", "sessions", "tools"];
@@ -15,28 +16,101 @@ export const inject = ["agents", "sessions", "tools"];
 export function apply(ctx, input = {}) {
   const config = resolveConfig(input);
   // R4 W1: without `input.myFish` the fork is byte-equivalent to upstream 0.5.24 — no broker, no gating.
-  const myFish = input.myFish ?? null;
-  // Canonical-capture composition: the host supplies the authority predicates
-  // (trusted inbound markers + Outbox sent receipts); the fork adds the closed
-  // shape check, one-capture-per-event dedup and delivery-metadata reduction.
+  const activation = resolveMyFishActivation(input, ctx);
+  const myFish = activation.active ? input.myFish : null;
+  if (activation.active && activation.reason !== null) {
+    ctx.logger?.warn?.("openviking-memory: myfish activation failed closed (%s); memory operations are denied", activation.reason);
+  }
+  if (activation.ledger !== null) {
+    // The durable deny ledger is the OV-side authority for forget/restore; the SA Router keeps its own policy epoch.
+    ctx.provide?.("openvikingMyFishRevocation", activation.ledger);
+  }
+  // Canonical-capture composition: trusted inbound markers and Outbox sent receipts come from the SA authority
+  // (or explicit fixture predicates); the fork adds the closed shape check, dedup and delivery-metadata reduction.
+  // R4 §6.2: the Router registers a durable binding per delivered real inbound and per assistant final. The canonical
+  // payload replaces the Router-generated prompt with the verbatim user text; the provider never stores the wrapper.
+  const canonicalInboundPayload = (event) => {
+    const authority = activation.authority;
+    if (authority === null || typeof authority?.capturePayload !== "function") return null;
+    try {
+      const canonical = authority.capturePayload(event);
+      return canonical && typeof canonical.text === "string" && canonical.text !== "" ? canonical : null;
+    } catch {
+      return null;
+    }
+  };
+  /**
+   * Assistant finals: the authority reports `sent` only once the unique Outbox holds a durable receipt for the intent
+   * the final text was handed to. `pending` is the one deferrable state (the send may still be in flight); anything
+   * else — drafts, unbound messages, failed/unknown sends — is denied and never queued.
+   */
+  const sentDecision = (event, context = {}) => {
+    const authority = activation.authority;
+    if (authority !== null && typeof authority?.canonicalSent === "function") {
+      try {
+        const decision = authority.canonicalSent(event, context);
+        if (decision?.ok === true) return "sent";
+        return decision?.code === "RECEIPT_NOT_SENT" ? "pending" : "denied";
+      } catch {
+        return "denied";
+      }
+    }
+    if (myFish?.authority?.isConfirmedSent?.(event) === true
+      || activation.authority?.isConfirmedSent?.(event) === true
+      || sentReceiptMatches(activation.authority, event)) return "sent";
+    return "denied";
+  };
+  const captureAuthority = {
+    // Production: only the authority's canonical payload admits a real inbound, so the stored body is the verbatim
+    // user text. The explicit `myFish.authority` predicate is the fixture/test seam and never the production path.
+    isTrustedInbound: (event) => canonicalInboundPayload(event) !== null
+      || myFish?.authority?.isTrustedInbound?.(event) === true,
+    isConfirmedSent: (event) => sentDecision(event) === "sent",
+    sentDecision,
+  };
   const dedup = myFish ? createCaptureDedup() : null;
   const authorizeCapture = myFish
     ? (query) => {
         const { event, payload } = query;
         if (event !== undefined) {
-          if (!isCanonicalCapture(event, myFish.authority ?? {})) return false;
-          const key = `${query.sessionId}::${event?.id ?? event?.data?.id ?? ""}`;
-          if (dedup.seen(key)) return false;
-          return true;
+          const decision = classifyCapture(event, captureAuthority, { sessionId: query.dshSessionId ?? null });
+          if (decision === "pending") return "defer";
+          if (decision === "denied") return false;
+          const key = `${query.sessionId}::${captureEventId(event)}`;
+          return !dedup.seen(key);
         }
-        // Payload-only layer (direct addMessage): dedup on the serialized body; never canonicalize drafts here.
+        // Payload-only layer (direct addMessage, after the runtime's event gate): dedup on the serialized body.
         if (!payload || typeof payload !== "object") return false;
         const key = `payload::${query.sessionId}::${JSON.stringify(payload)}`;
         return !dedup.seen(key);
       }
     : undefined;
-  const broker = myFish ? createMyFishBroker({ policy: myFish.policy ?? {}, denyList: myFish.denyList ?? null,
-    authorizeCapture, now: myFish.now }) : null;
+  /** Re-check a deferred assistant capture on pending-queue replay; provenance is stripped before the wire. */
+  const captureReplay = activation.brokerAllowedOps === null
+    ? ({ payload, sessionId }) => {
+        const messageId = payload?.myfish_capture?.message_id;
+        if (typeof messageId !== "string" || messageId === "") return "deny";
+        const decision = sentDecision(
+          { type: "assistant/message", data: { message: { id: messageId, role: "assistant" } } },
+          { sessionId: payload?.myfish_capture?.dsh_session_id ?? null, replay: true },
+        );
+        if (decision === "sent") {
+          dedup?.seen(`${sessionId}::${messageId}`);
+          return "allow";
+        }
+        return decision === "pending" ? "pending" : "deny";
+      }
+    : () => "deny";
+  const broker = myFish ? createMyFishBroker({
+    policy: activation.brokerAllowedOps === null ? (myFish.policy ?? {}) : { ...(myFish.policy ?? {}), allowedOps: activation.brokerAllowedOps },
+    denyList: activation.ledger ?? myFish.denyList ?? null,
+    authorizeCapture: activation.brokerAllowedOps === null ? authorizeCapture : () => false,
+    capturePayload: activation.brokerAllowedOps === null
+      ? (query) => canonicalCapturePayload(query.payload, canonicalInboundPayload(query.event))
+      : () => null,
+    captureReplay,
+    now: myFish.now,
+  }) : null;
   const innerClient = new OpenVikingClient(config);
   const client = broker ? createBrokerClient(broker, innerClient) : innerClient;
   const runtime = new OpenVikingRuntime(client, config, ctx.logger, cwd => (
@@ -140,6 +214,18 @@ export function apply(ctx, input = {}) {
   // allows it — fail-closed default is off.
   if (broker === null || broker.allowsMcp()) mountOpenVikingMcp(ctx, config);
   mountOpenVikingSkills(ctx);
+}
+
+/** True only when the authority's durable Outbox receipt for this event/message id is `sent`. */
+function sentReceiptMatches(authority, event) {
+  if (authority === null || typeof authority?.sentReceipt !== "function") return false;
+  const id = event?.id ?? event?.data?.id;
+  if (typeof id !== "string" || id === "") return false;
+  try {
+    return authority.sentReceipt(id)?.ok === true;
+  } catch {
+    return false;
+  }
 }
 
 // Resolve when `promise` settles or `signal` aborts, whichever comes first. An
