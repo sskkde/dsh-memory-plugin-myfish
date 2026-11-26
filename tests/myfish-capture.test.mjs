@@ -7,7 +7,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { captureKey, createCaptureDedup, isCanonicalCapture, reduceToDeliveryMetadata } from "../src/myfish/capture.mjs";
+import { captureKey, createCaptureDedup, isCanonicalCapture, reduceToDeliveryMetadata, withMemberId } from "../src/myfish/capture.mjs";
 
 const inboundEvent = (overrides = {}) => ({
   id: "evt-1",
@@ -77,4 +77,12 @@ test("non-text payload parts reduce to delivery metadata; bodies never travel", 
   // Text-only payloads pass through unchanged.
   const textOnly = { role: "user", parts: [{ type: "text", text: "普通文本" }] };
   assert.equal(reduceToDeliveryMetadata(textOnly).delivery_metadata, undefined);
+});
+
+test("stable member id is attached only to user capture as content attribution", () => {
+  const user = { role: "user", parts: [{ type: "text", text: "hi" }] };
+  assert.deepEqual(withMemberId(user, "123456789"), { ...user, member_id: "123456789" });
+  assert.equal(withMemberId({ ...user, role: "assistant" }, "123456789").member_id, undefined);
+  assert.equal(withMemberId(user, "../owner").member_id, undefined);
+  assert.equal(withMemberId(user, "").member_id, undefined);
 });

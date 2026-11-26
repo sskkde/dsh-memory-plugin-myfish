@@ -82,6 +82,10 @@ export function apply(ctx, input = {}) {
       || myFish?.authority?.isTrustedInbound?.(event) === true,
     isConfirmedSent: (event) => sentDecision(event) === "sent",
     sentDecision,
+    memberIdForInbound: (event) => {
+      const canonical = canonicalInboundPayload(event);
+      return typeof canonical?.member_id === "string" ? canonical.member_id : "";
+    },
   };
   const dedup = myFish ? createCaptureDedup() : null;
   /**
@@ -138,6 +142,13 @@ export function apply(ctx, input = {}) {
   ), broker, {
     reduceToDeliveryMetadata,
     resolveMemoryScope: sessionId => activation.resolveAuthority?.()?.memoryScopeOfSession?.(sessionId) ?? null,
+    resolveMemberId: (_sessionId, event) => {
+      try {
+        return activation.resolveAuthority?.()?.capturePayload?.(event)?.member_id ?? "";
+      } catch {
+        return "";
+      }
+    },
   });
   const skipMemory = session => (
     config.skipSubagentSessions && session?.header?.origin === "subagent"

@@ -132,3 +132,10 @@ export function reduceToDeliveryMetadata(payload) {
   }
   return reduced;
 }
+
+/** Attach a trusted stable member id as content attribution; never a peer/authorization value. */
+export function withMemberId(payload, memberId) {
+  if (!payload || typeof payload !== "object" || payload.role !== "user") return payload;
+  if (typeof memberId !== "string" || !/^[A-Za-z0-9_.@-]{1,128}$/u.test(memberId)) return payload;
+  return { ...payload, member_id: memberId };
+}

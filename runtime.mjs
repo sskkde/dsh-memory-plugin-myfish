@@ -1,5 +1,5 @@
 import { isCaptureEnabled } from "./shared/capture-utils.mjs";
-import { captureEventId } from "./src/myfish/capture.mjs";
+import { captureEventId, withMemberId } from "./src/myfish/capture.mjs";
 import { buildProfileBlock } from "./shared/profile-inject.mjs";
 import { buildRecallBlock, isRecallEnabled } from "./shared/recall-core.mjs";
 import {
@@ -198,6 +198,9 @@ export class OpenVikingRuntime {
         : value
     );
     payload = withPeer(payload);
+    // Content attribution only: the stable member id is bound by the SA's canonical inbound,
+    // never derived from the prompt or model text. It must not become a peer/authorization value.
+    payload = withMemberId(payload, this.hooks?.resolveMemberId?.(session.id, event));
     // R4 W1: the canonical-capture gate runs BEFORE any queueing — a non-canonical
     // or duplicate event never reaches the pending queue or the provider. Files
     // and other non-text parts are reduced to delivery metadata here.
@@ -228,6 +231,8 @@ export class OpenVikingRuntime {
         payload = this.hooks.reduceToDeliveryMetadata(payload);
       }
       payload = withPeer(payload);
+      // Canonical substitution may have dropped the attribution; re-attach it.
+      payload = withMemberId(payload, this.hooks?.resolveMemberId?.(session.id, event));
     }
     this.enqueueWrite(state, async () => {
       if (state.hasPendingWrites) {
