@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { OpenVikingClient } from "../client.mjs";
-import { memoryPolicyFor, normalizeMemoryScope, refreshedMemoryScope, sessionMemoryScope } from "../src/myfish/memory-scope.mjs";
+import {
+  effectiveMemoryScope,
+  memoryPolicyFor,
+  normalizeMemoryScope,
+  refreshedEffectiveScope,
+  refreshedMemoryScope,
+  sessionMemoryScope,
+} from "../src/myfish/memory-scope.mjs";
 
 test("group scope normalizes to one explicit peer and a peer-only policy", () => {
   const scope = normalizeMemoryScope({
@@ -78,13 +85,19 @@ test("commit carries the same memory_policy override", async () => {
   });
 });
 
-test("worker preset and task scope are disabled; unregistered stays upstream", () => {
+test("worker preset and task scope are disabled; unregistered stays upstream only without myfish", () => {
   assert.deepEqual(sessionMemoryScope({ id: "w", header: { agentPreset: "dsh-superagent-worker" } }, () => null), { kind: "none" });
   assert.deepEqual(sessionMemoryScope({ id: "s" }, () => ({ kind: "none" })), { kind: "none" });
   assert.equal(sessionMemoryScope({ id: "s" }, () => null), null);
   assert.deepEqual(sessionMemoryScope({ id: "s" }, () => ({ kind: "scoped", allow_self: false, peer_ids: ["qq-group-1"] })), {
     kind: "scoped", allow_self: false, peer_ids: ["qq-group-1"],
   });
+  // Upstream plugin (no myfish broker): an unregistered Session has no scope at all.
+  assert.equal(effectiveMemoryScope({ id: "s" }, () => null, false), null);
+  // Myfish active: unregistered authority must fail closed, never the actor/self view.
+  assert.deepEqual(effectiveMemoryScope({ id: "s" }, () => null, true), { kind: "none" });
+  assert.deepEqual(effectiveMemoryScope({ id: "s" }, () => ({ kind: "bogus" }), true), { kind: "none" });
+  assert.deepEqual(effectiveMemoryScope({ id: "s" }, () => null, true), refreshedEffectiveScope(null, null, true));
 });
 
 test("missing authority after scoping fails closed instead of falling back", () => {
@@ -93,4 +106,8 @@ test("missing authority after scoping fails closed instead of falling back", () 
   assert.deepEqual(refreshedMemoryScope(scoped, undefined), { kind: "none" });
   assert.equal(refreshedMemoryScope(null, null), null);
   assert.deepEqual(refreshedMemoryScope(scoped, scoped), scoped);
+  // Myfish active: a still-unregistered Session is disabled on refresh too.
+  assert.deepEqual(refreshedEffectiveScope(null, null, true), { kind: "none" });
+  assert.equal(refreshedEffectiveScope(null, null, false), null);
+  assert.deepEqual(refreshedEffectiveScope(scoped, null, true), { kind: "none" });
 });

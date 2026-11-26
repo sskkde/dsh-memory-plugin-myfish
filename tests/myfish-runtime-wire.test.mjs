@@ -253,7 +253,10 @@ test("a deferred assistant capture waits in the pending queue and is written onl
     });
     const { inner, calls, bodies } = innerRecording();
     const client = createBrokerClient(broker, inner);
-    const runtime = new OpenVikingRuntime(client, resolveConfig({}), { debug: () => {}, warn: () => {}, error: () => {} }, () => ({ peerId: "peer-1" }), broker, {});
+    // With myfish active every live Session carries a trusted scope; an unregistered one is disabled.
+    // This fixture exercises the capture queue, so it registers the owner-private scope the SA would hand over.
+    const hooks = { resolveMemoryScope: () => ({ kind: "scoped", allow_self: true, peer_ids: [] }) };
+    const runtime = new OpenVikingRuntime(client, resolveConfig({}), { debug: () => {}, warn: () => {}, error: () => {} }, () => ({ peerId: "peer-1" }), broker, hooks);
     runtime.capture({ id: "sess-defer" }, {
       type: "assistant/message",
       data: { message: { id: "msg-a", role: "assistant", content: [{ type: "text", text: "最终回复" }], source: { kind: "model" } } },

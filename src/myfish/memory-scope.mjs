@@ -57,6 +57,19 @@ export function sessionMemoryScope(session, resolve) {
 }
 
 /**
+ * Effective scope for one Session in this deployment. With myfish active the
+ * plugin must not fall back to the upstream actor/self view: a Session that
+ * never registered authority (or lost it before the first snapshot) is a
+ * fail-closed `none`. Without myfish the plugin keeps its original upstream
+ * behaviour, where an unregistered Session has no memory scope at all.
+ */
+export function effectiveMemoryScope(session, resolve, myfishActive) {
+  const scope = sessionMemoryScope(session, resolve);
+  if (scope === null && myfishActive === true) return Object.freeze({ kind: "none" });
+  return scope;
+}
+
+/**
  * Refresh a previously scoped session. A disappeared authority is a fail-closed
  * revocation, not a signal to fall back to the upstream workspace peer.
  */
@@ -67,4 +80,11 @@ export function refreshedMemoryScope(previous, raw) {
       : Object.freeze({ kind: "none" });
   }
   return normalizeMemoryScope(raw);
+}
+
+/** Refresh wrapper: with myfish active a still-null scope means "unregistered", i.e. disabled. */
+export function refreshedEffectiveScope(previous, raw, myfishActive) {
+  const next = refreshedMemoryScope(previous, raw);
+  if (next === null && myfishActive === true) return Object.freeze({ kind: "none" });
+  return next;
 }

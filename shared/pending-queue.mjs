@@ -198,6 +198,15 @@ export async function enqueue(type, sessionId, payload, options = {}) {
     retries: 0,
     dedupKey,
   };
+  // DSH-my-fish: provenance for replay authorization. Without it a replay under
+  // an active scope broker cannot prove which Session/audience the write came
+  // from, so the entry stays held (fail-closed) until TTL cleanup.
+  if (typeof options.dshSessionId === "string" && options.dshSessionId) {
+    entry.dshSessionId = options.dshSessionId;
+  }
+  if (options.memoryScope && typeof options.memoryScope === "object") {
+    entry.memoryScope = options.memoryScope;
+  }
 
   try {
     await ensurePendingDir(dir);
@@ -369,6 +378,9 @@ export async function cleanStale() {
  * @param {Function} fetchJSON - the configured fetchJSON from makeFetchJSON
  * @param {Function} log - logger function
  * @param {object} [options]
+ * @param {Function} [options.authorizeEntry] - replay-time authorization gate;
+ *   receives a queue entry and returns `{ allow: boolean, payload?: object }`.
+ *   A disallowed entry is held in the queue without consuming retries.
  * @param {boolean} [options.consumeRetries=true] - when false, retryable
  *   failures release their claim instead of incrementing the retry count, so
  *   a background drainer can keep retrying a transient failure without
@@ -381,7 +393,7 @@ export async function replayPending(fetchJSON, log, options = {}) {
   const pending = await listPending();
 
   if (pending.length === 0) {
-    return { replayed: 0, failed: 0, skipped: 0, deferred: 0 };
+    return { replayed: 0, failed: 0, skipped: 0, deferred: 0, held: 0 };
   }
 
   const replayLimit = getReplayLimit();
@@ -391,12 +403,32 @@ export async function replayPending(fetchJSON, log, options = {}) {
   let failed = 0;
   let skipped = 0;
   let deferred = 0;
+  let held = 0;
   let processed = 0;
 
   for (const { filename, entry } of pending) {
     if (processed >= replayLimit) {
       deferred++;
       continue;
+    }
+
+    // Authorization is a read-only gate that runs BEFORE the retry budget and
+    // the claim: an entry whose provenance cannot be re-established must stay
+    // queued without consuming retries or being sent.
+    let replayPayload = entry.payload;
+    if (typeof options.authorizeEntry === "function") {
+      let verdict;
+      try {
+        verdict = options.authorizeEntry(entry);
+      } catch {
+        verdict = { allow: false };
+      }
+      if (!verdict || verdict.allow !== true) {
+        held++;
+        skipped++;
+        continue;
+      }
+      if (verdict.payload !== undefined) replayPayload = verdict.payload;
     }
 
     if ((entry.retries || 0) >= getMaxRetries()) {
@@ -418,12 +450,12 @@ export async function replayPending(fetchJSON, log, options = {}) {
       if (entry.type === "addMessage") {
         res = await fetchJSON(`/api/v1/sessions/${encodedSid}/messages`, {
           method: "POST",
-          body: JSON.stringify(entry.payload),
+          body: JSON.stringify(replayPayload),
         });
       } else if (entry.type === "commitSession") {
         res = await fetchJSON(`/api/v1/sessions/${encodedSid}/commit`, {
           method: "POST",
-          body: JSON.stringify(entry.payload || {}),
+          body: JSON.stringify(replayPayload || {}),
         });
       } else {
         await dequeue(claimedFilename);
@@ -480,8 +512,9 @@ export async function replayPending(fetchJSON, log, options = {}) {
     failed,
     skipped,
     deferred,
+    held,
     cleaned,
   });
 
-  return { replayed, failed, skipped, deferred };
+  return { replayed, failed, skipped, deferred, held };
 }

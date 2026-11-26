@@ -17,7 +17,8 @@ import {
   promptText,
 } from "./capture.mjs";
 import { deriveDshSessionId } from "./session-id.mjs";
-import { memoryPolicyFor, refreshedMemoryScope, sessionMemoryScope } from "./src/myfish/memory-scope.mjs";
+import { effectiveMemoryScope, memoryPolicyFor, refreshedEffectiveScope } from "./src/myfish/memory-scope.mjs";
+import { authorizePendingReplay } from "./src/myfish/replay-scope.mjs";
 
 export class OpenVikingRuntime {
   constructor(client, config, logger = console, resolveSessionPeer = null, broker = null, hooks = {}) {
@@ -48,7 +49,7 @@ export class OpenVikingRuntime {
       },
       cwd,
     });
-    const scope = sessionMemoryScope(session, id => this.hooks?.resolveMemoryScope?.(id) ?? null);
+    const scope = effectiveMemoryScope(session, id => this.hooks?.resolveMemoryScope?.(id) ?? null, this.broker !== null);
     const memoryPeerId = scope?.kind === "scoped" && scope.peer_ids.length > 0 ? scope.peer_ids[0] : "";
     state = {
       dshSessionId: String(session.id),
@@ -79,7 +80,7 @@ export class OpenVikingRuntime {
 
   refreshScope(state) {
     const raw = this.hooks?.resolveMemoryScope?.(state.dshSessionId) ?? null;
-    const next = refreshedMemoryScope(state.memoryScope, raw);
+    const next = refreshedEffectiveScope(state.memoryScope, raw, this.broker !== null);
     if (JSON.stringify(next) === JSON.stringify(state.memoryScope)) return state;
     state.memoryScope = next;
     state.memoryPeerId = next?.kind === "scoped" && next.peer_ids.length > 0 ? next.peer_ids[0] : "";
@@ -375,7 +376,13 @@ export class OpenVikingRuntime {
   async enqueuePending(state, type, payload) {
     const createdAt = Math.max(Date.now(), state.pendingCreatedAt + 1);
     state.pendingCreatedAt = createdAt;
-    const result = await enqueue(type, state.ovSessionId, payload, { createdAt });
+    // Under the myfish broker every write carries the Session id and the scope
+    // snapshot it was captured under, so replay can re-authorize it later. With
+    // no broker (upstream plugin) the entry stays exactly upstream-shaped.
+    const provenance = this.broker
+      ? { dshSessionId: state.dshSessionId, memoryScope: state.memoryScope }
+      : {};
+    const result = await enqueue(type, state.ovSessionId, payload, { createdAt, ...provenance });
     if (result.ok) {
       // Log the latch transition only: every message that follows while the
       // latch holds takes the cheap enqueue path, so this fires once per
@@ -441,12 +448,28 @@ export class OpenVikingRuntime {
    * passes consumeRetries:false so transient failures stay retryable.
    */
   async replayPendingQueue(options = {}) {
-    await replayPending(
+    const settings = this.broker
+      ? { ...options, authorizeEntry: entry => this.authorizeReplayEntry(entry) }
+      : options;
+    return replayPending(
       (path, init) => this.client.fetchJSON(path, init),
       (stage, data) => this.log(stage, data),
-      options,
+      settings,
     );
   }
+
+  /**
+   * Re-authorize one queued write before it is sent. See replay-scope.mjs: a
+   * queue entry is replayable only when its original DSH Session still has the
+   * SAME scoped authority now; no provenance / none / changed audience holds it.
+   */
+  authorizeReplayEntry(entry) {
+    return authorizePendingReplay(entry, {
+      resolveMemoryScope: id => this.hooks?.resolveMemoryScope?.(id) ?? null,
+      deriveSessionId: deriveDshSessionId,
+    });
+  }
+
 
   /**
    * One drainer tick, following the session-start replay flow: probe health
