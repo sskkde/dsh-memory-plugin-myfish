@@ -135,7 +135,10 @@ export function apply(ctx, input = {}) {
     // Rebuild from the host input, not the config already merged for boot's cwd.
     // The shared loader preserves host/env precedence over workspace peers.
     resolveConfig(input, process.env, cwd).effectivePeer
-  ), broker, { reduceToDeliveryMetadata });
+  ), broker, {
+    reduceToDeliveryMetadata,
+    resolveMemoryScope: sessionId => activation.resolveAuthority?.()?.memoryScopeOfSession?.(sessionId) ?? null,
+  });
   const skipMemory = session => (
     config.skipSubagentSessions && session?.header?.origin === "subagent"
   );

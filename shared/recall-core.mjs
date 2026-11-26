@@ -309,11 +309,24 @@ async function resolveTargetUri(fetchJSON, targetUri, actorPeerId = "") {
   return `viking://user/${space}/${parts.join("/")}`;
 }
 
+function isPeerMemoryUri(uri, memoryPeerId) {
+  if (typeof uri !== "string" || typeof memoryPeerId !== "string" || memoryPeerId === "") return false;
+  const escaped = memoryPeerId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^viking://(?:~|user/[^/]+)/peers/${escaped}/memories(?:/|$)`).test(uri);
+}
+
 async function searchOneSource(fetchJSON, cfg, query, source, limit, options) {
   const actorPeerId = options.actorPeerId || "";
-  const home = await resolveTargetUri(fetchJSON, source.uri, actorPeerId);
-  const targets = [...new Set(cfg.user
-    ? [`viking://user/${cfg.user}/${source.bucket}`, home] : [home])];
+  const memoryPeerId = typeof options.memoryPeerId === "string" && /^[A-Za-z0-9_.@-]{1,128}$/u.test(options.memoryPeerId)
+    ? options.memoryPeerId
+    : "";
+  if (memoryPeerId && source.type !== "memory") return [];
+  const home = memoryPeerId
+    ? `viking://~/peers/${memoryPeerId}/memories`
+    : await resolveTargetUri(fetchJSON, source.uri, actorPeerId);
+  const targets = [...new Set(memoryPeerId
+    ? [home]
+    : cfg.user ? [`viking://user/${cfg.user}/${source.bucket}`, home] : [home])];
   const sessionId = String(options.sessionId || "").trim();
   const search = async (target, session) => {
     const body = { query, target_uri: target, limit, score_threshold: 0 };
@@ -347,12 +360,13 @@ async function searchOneSource(fetchJSON, cfg, query, source, limit, options) {
 }
 
 async function searchAllSources(fetchJSON, cfg, query, perSourceLimit, options, log = () => {}) {
+  const sources = options.memoryPeerId ? SOURCES.filter(source => source.type === "memory") : SOURCES;
   const results = await Promise.all(
-    SOURCES.map((src) => searchOneSource(fetchJSON, cfg, query, src, perSourceLimit, options)),
+    sources.map((src) => searchOneSource(fetchJSON, cfg, query, src, perSourceLimit, options)),
   );
   const all = results.flat();
   log("recall_search_summary", {
-    counts: SOURCES.map((src, i) => ({ type: src.type, uri: src.uri, count: results[i].length })),
+    counts: sources.map((src, i) => ({ type: src.type, uri: src.uri, count: results[i].length })),
     total: all.length,
   });
   return all;
@@ -711,12 +725,15 @@ async function recallForPeer(fetchJSON, cfg, query, options = {}) {
   if (!trimmed) return emptyRecall("no_results");
 
   // Assembly happens server-side when the deployment offers the context face;
-  // older servers fall through to /recall, then to raw find.
-  const serverBlock = await buildServerAssembledBlock(fetchJSON, cfg, trimmed, {
-    ...options,
-    actorPeerId,
-    log,
-  });
+  // older servers fall through to /recall, then to raw find. A peer-scoped
+  // recall skips it: the context face has no per-peer target here.
+  const serverBlock = options.memoryPeerId
+    ? null
+    : await buildServerAssembledBlock(fetchJSON, cfg, trimmed, {
+        ...options,
+        actorPeerId,
+        log,
+      });
   if (serverBlock !== null) {
     if (!serverBlock) return emptyRecall("no_results");
     // The server rendered one budgeted unit, so nothing here degraded to a
@@ -737,7 +754,12 @@ async function recallForPeer(fetchJSON, cfg, query, options = {}) {
 
   const profile = buildQueryProfile(trimmed);
   const scoreThreshold = Number.isFinite(Number(cfg.scoreThreshold)) ? Number(cfg.scoreThreshold) : 0.35;
-  const filtered = raw.filter((it) => clampScore(it.score) >= scoreThreshold);
+  // Defense in depth: the server target is the peer root, but a misbehaving
+  // server must not be able to turn a group recall into self/other-peer text.
+  const scoped = options.memoryPeerId
+    ? raw.filter((it) => isPeerMemoryUri(it.uri, options.memoryPeerId))
+    : raw;
+  const filtered = scoped.filter((it) => clampScore(it.score) >= scoreThreshold);
   filtered.sort((a, b) => rankItem(b, profile) - rankItem(a, profile));
   const picked = dedupeItems(filtered).slice(0, recallLimit);
   log("recall_picked", {

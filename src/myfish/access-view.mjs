@@ -178,9 +178,9 @@ export function createBrokerClient(broker, inner) {
       if (!guard("health", "/health")) return refuse("MYFISH_VIEW_DENIED");
       return inner.healthResult();
     },
-    async ensureSessionResult(sessionId, actorPeerId) {
+    async ensureSessionResult(sessionId, actorPeerId, memoryPolicy = null) {
       if (!guard("session.ensure", "/api/v1/sessions", 0, { subject: sessionId })) return refuse("MYFISH_VIEW_DENIED");
-      return inner.ensureSessionResult(sessionId, actorPeerId);
+      return inner.ensureSessionResult(sessionId, actorPeerId, memoryPolicy);
     },
     async getSession(sessionId, actorPeerId) {
       if (!guard("session.metadata", `/api/v1/sessions/${sessionId}`, 0, { subject: sessionId })) return refuse("MYFISH_VIEW_DENIED");

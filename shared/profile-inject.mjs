@@ -378,9 +378,15 @@ export async function buildProfileBlock(fetchJSON, totalBudgetTokens, actorPeerI
     : Infinity;
   const skillBudget = Math.min(skillCatalogTokenBudget, Math.floor(capTokens / 4));
   const space = await resolveUserSpace(fetchJSON, actorPeerId);
-  const profileUri = `viking://user/${space}/memories/profile.md`;
-  const prefUri = `viking://user/${space}/memories/preferences`;
-  const entUri = `viking://user/${space}/memories/entities`;
+  const memoryPeerId = typeof options.memoryPeerId === "string" && /^[A-Za-z0-9_.@-]{1,128}$/u.test(options.memoryPeerId)
+    ? options.memoryPeerId
+    : "";
+  const memoryRoot = memoryPeerId
+    ? `viking://user/${space}/peers/${memoryPeerId}/memories`
+    : `viking://user/${space}/memories`;
+  const profileUri = `${memoryRoot}/profile.md`;
+  const prefUri = `${memoryRoot}/preferences`;
+  const entUri = `${memoryRoot}/entities`;
 
   const [profile, prefs, ents, skillGroups] = await Promise.all([
     readProfile(fetchJSON, profileUri, actorPeerId),

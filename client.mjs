@@ -16,10 +16,12 @@ export class OpenVikingClient {
     return response;
   }
 
-  async ensureSessionResult(sessionId, actorPeerId) {
+  async ensureSessionResult(sessionId, actorPeerId, memoryPolicy = null) {
+    const body = { session_id: sessionId };
+    if (memoryPolicy !== null && typeof memoryPolicy === "object") body.memory_policy = memoryPolicy;
     const response = await this.fetchJSON("/api/v1/sessions", {
       method: "POST",
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify(body),
     }, { actorPeerId });
     return response;
   }
@@ -45,11 +47,13 @@ export class OpenVikingClient {
   }
 
   async commitSession(sessionId, actorPeerId, options = {}) {
+    const body = { keep_recent_count: 0 };
+    if (options.memoryPolicy !== null && typeof options.memoryPolicy === "object") body.memory_policy = options.memoryPolicy;
     return this.fetchJSON(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/commit`,
       {
         method: "POST",
-        body: JSON.stringify({ keep_recent_count: 0 }),
+        body: JSON.stringify(body),
       },
       { timeoutMs: options.timeoutMs ?? 30000, actorPeerId },
     );

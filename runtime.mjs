@@ -17,6 +17,7 @@ import {
   promptText,
 } from "./capture.mjs";
 import { deriveDshSessionId } from "./session-id.mjs";
+import { memoryPolicyFor, refreshedMemoryScope, sessionMemoryScope } from "./src/myfish/memory-scope.mjs";
 
 export class OpenVikingRuntime {
   constructor(client, config, logger = console, resolveSessionPeer = null, broker = null, hooks = {}) {
@@ -47,10 +48,21 @@ export class OpenVikingRuntime {
       },
       cwd,
     });
+    const scope = sessionMemoryScope(session, id => this.hooks?.resolveMemoryScope?.(id) ?? null);
+    const memoryPeerId = scope?.kind === "scoped" && scope.peer_ids.length > 0 ? scope.peer_ids[0] : "";
     state = {
       dshSessionId: String(session.id),
       ovSessionId: deriveDshSessionId(session.id),
-      config: { ...this.config, peerId: peer.peerId, legacyPeerId: peer.legacyPeerId },
+      agentPreset: session.header?.agentPreset,
+      upstreamPeerId: peer.peerId,
+      upstreamLegacyPeerId: peer.legacyPeerId,
+      // A scoped session must not use the actor-peer view: it always includes
+      // self. Profile/recall target the exact peer path instead.
+      config: { ...this.config, peerId: scope ? "" : peer.peerId, legacyPeerId: scope ? "" : peer.legacyPeerId },
+      memoryScope: scope,
+      memoryPeerId,
+      memoryPolicy: memoryPolicyFor(scope),
+      disabled: scope?.kind === "none",
       ready: false,
       profileBlock: "",
       profileDelivered: false,
@@ -65,12 +77,29 @@ export class OpenVikingRuntime {
     return state;
   }
 
+  refreshScope(state) {
+    const raw = this.hooks?.resolveMemoryScope?.(state.dshSessionId) ?? null;
+    const next = refreshedMemoryScope(state.memoryScope, raw);
+    if (JSON.stringify(next) === JSON.stringify(state.memoryScope)) return state;
+    state.memoryScope = next;
+    state.memoryPeerId = next?.kind === "scoped" && next.peer_ids.length > 0 ? next.peer_ids[0] : "";
+    state.memoryPolicy = memoryPolicyFor(next);
+    state.disabled = next?.kind === "none";
+    state.config.peerId = next ? "" : state.upstreamPeerId;
+    state.config.legacyPeerId = next ? "" : state.upstreamLegacyPeerId;
+    state.ready = false;
+    state.profileBlock = "";
+    state.profileDelivered = false;
+    return state;
+  }
+
   async initialize(agent) {
     const state = this.stateFor(agent.session);
     return this.ensureState(state);
   }
 
   async ensureState(state) {
+    if (state.disabled) return state;
     if (state.ready) return state;
     if (state.initializing) return state.initializing;
     state.initializing = this.initializeState(state).finally(() => {
@@ -89,6 +118,7 @@ export class OpenVikingRuntime {
     const ensured = await this.client.ensureSessionResult(
       state.ovSessionId,
       state.config.peerId,
+      state.memoryPolicy,
     );
     if (
       !ensured.ok
@@ -107,7 +137,7 @@ export class OpenVikingRuntime {
       (path, init, options) => this.client.fetchJSON(path, init, options),
       state.config.profileTokenBudget,
       state.config.peerId,
-      state.config,
+      { ...state.config, memoryPeerId: state.memoryPeerId, ...(state.memoryPeerId ? { skillCatalog: false } : {}) },
     );
     state.profileBlock = profile?.block
       ? [
@@ -121,7 +151,9 @@ export class OpenVikingRuntime {
   }
 
   async profileMessage(agent) {
-    const state = await this.initialize(agent);
+    const state = this.refreshScope(this.stateFor(agent.session));
+    if (state.disabled) return null;
+    await this.ensureState(state);
     if (!state.ready || !state.profileBlock || state.profileDelivered) return null;
     if (hasStartupProfile(agent)) {
       state.profileDelivered = true;
@@ -132,8 +164,10 @@ export class OpenVikingRuntime {
   }
 
   async recallMessage(agent, messages) {
-    const state = await this.initialize(agent);
-    if (!state.ready || !isRecallEnabled(state.config)) return null;
+    const state = this.refreshScope(this.stateFor(agent.session));
+    if (state.disabled) return null;
+    await this.ensureState(state);
+    if (state.disabled || !state.ready || !isRecallEnabled(state.config)) return null;
     const query = promptText(messages);
     if (!query || query.length < state.config.minQueryLength) return null;
     const block = await buildRecallBlock(
@@ -143,6 +177,7 @@ export class OpenVikingRuntime {
       {
         actorPeerId: state.config.peerId,
         legacyPeerId: state.config.legacyPeerId,
+        memoryPeerId: state.memoryPeerId,
         sessionId: state.ovSessionId,
         excludeUris: state.config.recallExcludeUris,
         log: (stage, data) => this.log(stage, data),
@@ -152,10 +187,17 @@ export class OpenVikingRuntime {
   }
 
   capture(session, event) {
-    const state = this.stateFor(session);
+    const state = this.refreshScope(this.stateFor(session));
+    if (state.disabled) return;
     if (!isCaptureEnabled(state.config)) return;
     let payload = captureEvent(event, state.config, state.toolNames);
     if (!payload) return;
+    const withPeer = (value) => (
+      state.memoryPeerId && value && typeof value === "object" && !Array.isArray(value)
+        ? { ...value, peer_id: state.memoryPeerId }
+        : value
+    );
+    payload = withPeer(payload);
     // R4 W1: the canonical-capture gate runs BEFORE any queueing — a non-canonical
     // or duplicate event never reaches the pending queue or the provider. Files
     // and other non-text parts are reduced to delivery metadata here.
@@ -185,6 +227,7 @@ export class OpenVikingRuntime {
       if (typeof this.hooks.reduceToDeliveryMetadata === "function") {
         payload = this.hooks.reduceToDeliveryMetadata(payload);
       }
+      payload = withPeer(payload);
     }
     this.enqueueWrite(state, async () => {
       if (state.hasPendingWrites) {
@@ -214,7 +257,8 @@ export class OpenVikingRuntime {
 
   maybeCommit(session, event) {
     if (event.type !== "turn/end") return;
-    const state = this.stateFor(session);
+    const state = this.refreshScope(this.stateFor(session));
+    if (state.disabled) return;
     if (!isCaptureEnabled(state.config)) return;
     this.enqueueWrite(state, async () => {
       if (state.hasPendingWrites) return;
@@ -227,6 +271,7 @@ export class OpenVikingRuntime {
       const response = await this.client.commitSession(
         state.ovSessionId,
         state.config.peerId,
+        { memoryPolicy: state.memoryPolicy },
       );
       this.log("commit", {
         sessionId: state.ovSessionId,
@@ -235,7 +280,7 @@ export class OpenVikingRuntime {
         error: response.ok ? undefined : response.error?.message || response.error?.code,
       });
       if (isRetryableFailure(response)) {
-        await this.enqueueFinalCommit(state, { keep_recent_count: 0 });
+        await this.enqueueFinalCommit(state, { keep_recent_count: 0, memory_policy: state.memoryPolicy });
       }
     });
   }
@@ -243,11 +288,15 @@ export class OpenVikingRuntime {
   dispose(session) {
     const state = this.states.get(session.id);
     if (!state) return;
+    if (state.disabled) {
+      this.states.delete(session.id);
+      return;
+    }
     if (state.disposing) return state.disposing;
     state.disposing = (async () => {
       this.enqueueWrite(state, async () => {
         if (!isCaptureEnabled(state.config)) return;
-        const commitPayload = { keep_recent_count: 0 };
+        const commitPayload = { keep_recent_count: 0, memory_policy: state.memoryPolicy };
         if (state.hasPendingWrites) {
           await this.enqueueFinalCommit(state, commitPayload);
           return;
@@ -256,7 +305,7 @@ export class OpenVikingRuntime {
         const response = await this.client.commitSession(
           state.ovSessionId,
           state.config.peerId,
-          { timeoutMs: Math.min(3000, Number(state.config.requestTimeoutMs) || 3000) },
+          { timeoutMs: Math.min(3000, Number(state.config.requestTimeoutMs) || 3000), memoryPolicy: state.memoryPolicy },
         );
         this.log("shutdown_commit", {
           sessionId: state.ovSessionId,
