@@ -16,7 +16,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -85,7 +85,10 @@ test("legacy entry without provenance, forged provenance and revoked/none sessio
   assert.equal(result.replayed, 1);
   assert.equal(result.held, 5);
   assert.equal(calls.length, 1);
-  assert.equal((await listPending()).length, 5);
+  // The two scope-recoverable holds stay queued for the bounded TTL; the
+  // never-replayable entries are quarantined (kept as evidence, not resent).
+  assert.equal((await listPending()).length, 2);
+  assert.equal(readdirSync(join(process.env.OPENVIKING_PENDING_DIR, "quarantine")).length, 3);
 }));
 
 test("a private Session revoked after enqueue (resolver turns none) replays nothing", () => withIsolatedPendingDir(async () => {

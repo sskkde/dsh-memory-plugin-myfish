@@ -30,6 +30,9 @@ export class OpenVikingRuntime {
     this.broker = broker;
     this.hooks = hooks;
     this.states = new Map();
+    // Authorization-held entries are not replayable writes: they stay in the
+    // queue as evidence but must not hold back a new assistant capture/commit.
+    this.heldKeys = new Set();
     this.drainTimer = null;
     this.drainRunning = false;
     this.drainPromise = Promise.resolve();
@@ -72,6 +75,10 @@ export class OpenVikingRuntime {
       initializationRetryable: false,
       hasPendingWrites: false,
       pendingCreatedAt: 0,
+      // W1 commit-owed marker: set when turn/end skips because a deferred write
+      // is still queued; re-evaluated only after an authorized replay owned by
+      // this same Session/scope has landed.
+      commitOwed: null,
       disposing: null,
     };
     this.states.set(session.id, state);
@@ -267,28 +274,156 @@ export class OpenVikingRuntime {
     if (state.disabled) return;
     if (!isCaptureEnabled(state.config)) return;
     this.enqueueWrite(state, async () => {
-      if (state.hasPendingWrites) return;
-      if (!state.ready && !(await this.ensureState(state)).ready) return;
-      const metadata = await this.client.getSession(
-        state.ovSessionId,
-        state.config.peerId,
-      );
-      if (Number(metadata?.pending_tokens || 0) < state.config.commitTokenThreshold) return;
-      const response = await this.client.commitSession(
-        state.ovSessionId,
-        state.config.peerId,
-        { memoryPolicy: state.memoryPolicy },
-      );
-      this.log("commit", {
-        sessionId: state.ovSessionId,
-        ok: response.ok,
-        trace_id: response.result?.trace_id || response.traceId,
-        error: response.ok ? undefined : response.error?.message || response.error?.code,
-      });
-      if (isRetryableFailure(response)) {
-        await this.enqueueFinalCommit(state, { keep_recent_count: 0, memory_policy: state.memoryPolicy });
+      if (state.hasPendingWrites) {
+        // The pending queue still owns part of this turn (a deferred assistant
+        // final or a failed write). Record the owed commit with the exact
+        // Session/scope snapshot and the ORIGINAL threshold; a later authorized
+        // replay re-verifies them before committing. Dropping this here is the
+        // W1 bug: dispose is already too late (revoked authority denies it).
+        this.deferCommit(state);
+        return;
       }
+      await this.commitTurn(state, state.config.commitTokenThreshold);
     });
+  }
+
+  /** Record the commit one turn still owes after its pending writes replay. */
+  deferCommit(state) {
+    state.commitOwed = {
+      dshSessionId: state.dshSessionId,
+      memoryScope: state.memoryScope ?? null,
+      threshold: Number(state.config.commitTokenThreshold) || 0,
+      at: Date.now(),
+    };
+    this.log("commit_owed", {
+      sessionId: state.ovSessionId,
+      pending: state.hasPendingWrites,
+      threshold: state.commitOwed.threshold,
+    });
+  }
+
+  /**
+   * Commit one turn if the provider's pending-token count already met the
+   * threshold. Clears the owed marker first so a duplicate trigger (drainer,
+   * deferred replay, restart or a second turn/end) can never commit twice.
+   */
+  async commitTurn(state, threshold) {
+    state.commitOwed = null;
+    const metadata = await this.client.getSession(
+      state.ovSessionId,
+      state.config.peerId,
+    );
+    const pendingTokens = Number(metadata?.pending_tokens || 0);
+    if (!(pendingTokens >= threshold)) {
+      this.log("commit_skipped_threshold", {
+        sessionId: state.ovSessionId,
+        pending_tokens: pendingTokens,
+        threshold,
+      });
+      return false;
+    }
+    const response = await this.client.commitSession(
+      state.ovSessionId,
+      state.config.peerId,
+      { memoryPolicy: state.memoryPolicy },
+    );
+    this.log("commit", {
+      sessionId: state.ovSessionId,
+      ok: response.ok,
+      trace_id: response.result?.trace_id || response.traceId,
+      error: response.ok ? undefined : response.error?.message || response.error?.code,
+    });
+    if (isRetryableFailure(response)) {
+      await this.enqueueFinalCommit(state, { keep_recent_count: 0, memory_policy: state.memoryPolicy });
+    }
+    return response.ok === true;
+  }
+
+  /**
+   * Re-check one recorded owed commit after the pending queue drained for this
+   * Session. The live authority is re-read (a revoked or changed audience wins
+   * over the recorded snapshot), the Session generation proxy is the scope
+   * snapshot itself (the SA authority returns the same scope only while the
+   * recorded generation is current), and the threshold is the ORIGINAL one.
+   */
+  async checkOwedCommit(state) {
+    const owed = state.commitOwed;
+    if (!owed) return;
+    if (state.disposing) {
+      state.commitOwed = null;
+      return;
+    }
+    this.refreshScope(state);
+    if (state.disabled || !isCaptureEnabled(state.config)) {
+      state.commitOwed = null;
+      this.log("commit_owed_dropped", {
+        sessionId: state.ovSessionId,
+        reason: state.disabled ? "scope_revoked" : "capture_disabled",
+      });
+      return;
+    }
+    if (state.dshSessionId !== owed.dshSessionId || !sameScope(owed.memoryScope, state.memoryScope)) {
+      state.commitOwed = null;
+      this.log("commit_owed_dropped", {
+        sessionId: state.ovSessionId,
+        reason: "scope_or_generation_changed",
+      });
+      return;
+    }
+    // Still queued (a held/unauthorized entry or a new failure): the replay was
+    // not the authorized drain this owed commit is waiting for.
+    if (state.hasPendingWrites) return;
+    if (!state.ready) {
+      const initialized = await this.ensureState(state);
+      if (!initialized.ready) {
+        if (!state.initializationRetryable) {
+          state.commitOwed = null;
+          this.log("commit_owed_dropped", {
+            sessionId: state.ovSessionId,
+            reason: "provider_unavailable",
+          });
+        }
+        return;
+      }
+      // Initialization re-reads the authority and can replay the queue itself.
+      this.refreshScope(state);
+      if (state.disabled || state.dshSessionId !== owed.dshSessionId || !sameScope(owed.memoryScope, state.memoryScope)) {
+        state.commitOwed = null;
+        this.log("commit_owed_dropped", {
+          sessionId: state.ovSessionId,
+          reason: "scope_or_generation_changed",
+        });
+        return;
+      }
+      if (state.hasPendingWrites) return;
+    }
+    await this.commitTurn(state, owed.threshold);
+  }
+
+  /**
+   * Give every Session with an owed commit one more chance after a replay run.
+   * The latch is refreshed first so the check sees the queue as it is now; the
+   * check itself is appended to the Session's write chain (never awaited here,
+   * because this sweep can run inside that chain).
+   */
+  async sweepOwedCommits() {
+    for (const state of [...this.states.values()]) {
+      if (state.disposing || !state.commitOwed) continue;
+      try {
+        await this.refreshPendingState(state);
+      } catch (error) {
+        this.log("commit_owed_sweep_error", {
+          sessionId: state.ovSessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
+      if (state.disposing || !state.commitOwed) continue;
+      // Run the check even while the queue still holds items: the check drops a
+      // revoked/changed scope BEFORE it decides to wait, so a stale owed marker
+      // can never survive a revocation and revive on a later replay.
+      this.enqueueWrite(state, () => this.checkOwedCommit(state));
+    }
   }
 
   dispose(session) {
@@ -428,7 +563,9 @@ export class OpenVikingRuntime {
   async refreshPendingState(state) {
     const wasPending = state.hasPendingWrites;
     const pending = (await listPending()).filter(
-      item => item.entry?.sessionId === state.ovSessionId,
+      item => item.entry?.sessionId === state.ovSessionId
+        && !this.heldKeys.has(item.entry?.dedupKey)
+        && !this.heldKeys.has(item.filename),
     );
     state.hasPendingWrites = pending.length > 0;
     state.pendingCreatedAt = pending.reduce(
@@ -449,13 +586,25 @@ export class OpenVikingRuntime {
    */
   async replayPendingQueue(options = {}) {
     const settings = this.broker
-      ? { ...options, authorizeEntry: entry => this.authorizeReplayEntry(entry) }
+      ? {
+          ...options,
+          authorizeEntry: entry => this.authorizeReplayEntry(entry),
+          onHeld: (entry, reason, filename) => {
+            this.heldKeys.add(entry?.dedupKey || filename);
+            this.log("pending_held", { type: entry?.type, sessionId: entry?.sessionId, reason, filename });
+          },
+        }
       : options;
-    return replayPending(
+    const result = await replayPending(
       (path, init) => this.client.fetchJSON(path, init),
       (stage, data) => this.log(stage, data),
       settings,
     );
+    // A replay is the only event that can turn a deferred turn/end into a
+    // committable one. Do it here, immediately, instead of waiting for the
+    // next turn or dispose (the W1 blocker).
+    await this.sweepOwedCommits();
+    return result;
   }
 
   /**
@@ -503,6 +652,11 @@ export class OpenVikingRuntime {
       for (const state of this.states.values()) {
         await this.refreshPendingState(state);
       }
+      // A deferred turn/end can be owed even when the pending queue is empty:
+      // the assistant capture may have been written directly, so no replay (and
+      // therefore no sweep from replayPendingQueue) will ever run. Sweep here on
+      // every drain tick so the owed commit is not stranded until the next turn.
+      await this.sweepOwedCommits();
     } finally {
       this.drainRunning = false;
     }
@@ -558,4 +712,9 @@ function hasStartupProfile(agent) {
 function isStartupProfile(message) {
   return isOpenVikingPluginMessage(message)
     && message.source.form === "instructions";
+}
+
+/** Exact scope equality: `allow_self` and the ordered peer list both decide the audience. */
+function sameScope(left, right) {
+  return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
 }

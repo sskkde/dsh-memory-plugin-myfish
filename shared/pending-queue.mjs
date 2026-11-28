@@ -31,6 +31,7 @@ const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_TTL_DAYS = 7;
 const DEFAULT_REPLAY_LIMIT = 50;
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
+const DEFAULT_HELD_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PENDING_DIR = () => join(homedir(), ".openviking", "pending");
 
 // Pending queue files may contain raw memory payload / transcript content.
@@ -71,6 +72,30 @@ function getTTLDays() {
 function getReplayLimit() {
   const v = parseInt(process.env.OPENVIKING_PENDING_REPLAY_LIMIT || "", 10);
   return Number.isFinite(v) && v > 0 ? v : DEFAULT_REPLAY_LIMIT;
+}
+
+function getHeldTTL() {
+  const v = parseInt(process.env.OPENVIKING_PENDING_HELD_TTL_MS || "", 10);
+  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_HELD_TTL_MS;
+}
+
+/**
+ * An entry whose provenance can never be re-established (legacy entry with no
+ * Session id, or a mismatched Session id) is quarantined immediately. Other
+ * authorization holds (revoked scope, changed audience) are quarantined after
+ * the bounded held TTL; they are never replayed or counted as delivered.
+ */
+async function quarantineHeldEntry(dir, filename, entry, reason) {
+  const always = reason === "missing_provenance" || reason === "provenance_mismatch";
+  const age = Date.now() - Number(entry.createdAt || 0);
+  if (!always && age < getHeldTTL()) return false;
+  const qdir = join(dir, "quarantine");
+  await mkdir(qdir, { recursive: true, mode: PENDING_DIR_MODE });
+  const target = join(qdir, filename.replace(/\.(json|processing)$/, ".json"));
+  const record = { ...entry, quarantine: { reason, at: new Date().toISOString() } };
+  await writeFile(target, JSON.stringify(record, null, 2), { mode: PENDING_FILE_MODE });
+  await unlink(join(dir, filename));
+  return true;
 }
 
 function stableStringify(value) {
@@ -390,6 +415,7 @@ export async function cleanStale() {
  */
 export async function replayPending(fetchJSON, log, options = {}) {
   const consumeRetries = options.consumeRetries !== false;
+  const pendingDir = getPendingDir();
   const pending = await listPending();
 
   if (pending.length === 0) {
@@ -424,8 +450,16 @@ export async function replayPending(fetchJSON, log, options = {}) {
         verdict = { allow: false };
       }
       if (!verdict || verdict.allow !== true) {
+        const reason = verdict?.reason || "unauthorized";
         held++;
         skipped++;
+        if (typeof options.onHeld === "function") {
+          try { options.onHeld(entry, reason, filename); } catch { /* evidence only */ }
+        }
+        const quarantined = await quarantineHeldEntry(pendingDir, filename, entry, reason);
+        if (quarantined) {
+          log("pending-queue", { action: "quarantined", sessionId: entry.sessionId, type: entry.type, reason });
+        }
         continue;
       }
       if (verdict.payload !== undefined) replayPayload = verdict.payload;
