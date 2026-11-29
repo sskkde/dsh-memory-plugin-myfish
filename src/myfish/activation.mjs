@@ -48,6 +48,10 @@ export function resolveMyFishActivation(input, ctx) {
   // only inside the host policy's allow list.
   const minimal = new Set(MINIMAL_ALLOWED_OPS);
   const fullOps = new Set(myFish.policy?.allowedOps ?? DEFAULT_ALLOWED_OPS);
+  // R4/R5 closeout (package B): the server-side admission surface is reachable
+  // only while the host turns the permit feature on; without it the op stays
+  // unknown and the broker denies it like every other unlisted path.
+  if (myFish.authorityAdmission === true) fullOps.add("authority");
   const allowedOpsGate = new Set(isReady() ? fullOps : minimal);
   allowedOpsGate.has = op => minimal.has(op) || (isReady() && fullOps.has(op));
   return {

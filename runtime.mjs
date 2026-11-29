@@ -613,6 +613,9 @@ export class OpenVikingRuntime {
    * SAME scoped authority now; no provenance / none / changed audience holds it.
    */
   authorizeReplayEntry(entry) {
+    if (this.broker?.allowRestore?.(entry) === false) {
+      return { allow: false, reason: "revocation_restore_blocked" };
+    }
     return authorizePendingReplay(entry, {
       resolveMemoryScope: id => this.hooks?.resolveMemoryScope?.(id) ?? null,
       deriveSessionId: deriveDshSessionId,

@@ -14,6 +14,8 @@
  * before the request, not reconciled afterwards. No response body is retained.
  */
 
+import { permitFamilyFor } from "./permit.mjs";
+
 export const VIEW_TTL_MS = 30_000;
 
 /** The operation each wire entry maps to. `unknown` is denied by default. */
@@ -38,6 +40,7 @@ export function operationOfCall(kind, path, method = "GET") {
     if (path.startsWith("/api/v1/fs/ls")) return "list";
     if (path.startsWith("/api/v1/skills")) return "skills";
     if (path.startsWith("/api/v1/system/status")) return "status";
+    if (path.startsWith("/api/v1/myfish/authority/")) return "authority";
     return "unknown";
   }
   return "unknown";
@@ -50,6 +53,10 @@ export function operationOfCall(kind, path, method = "GET") {
  */
 export function createMyFishBroker(options = {}) {
   const policy = options.policy ?? {};
+  // R4/R5 closeout (package B): server-side permit acquisition. When wired,
+  // gated memory ops acquire a server-issued permit before the wire; without
+  // it the OpenViking fork's storage gate denies the protected surface.
+  const permits = options.permits ?? null;
   const allowed = policy.allowedOps instanceof Set ? policy.allowedOps : new Set(policy.allowedOps ?? [
     "health", "session.ensure", "session.metadata", "status", "skills", "read", "list", "search", "capture.write", "commit",
   ]);
@@ -141,6 +148,9 @@ export function createMyFishBroker(options = {}) {
      */
     captureReplay: options.captureReplay ?? (() => "deny"),
 
+    /** Gate a restored queue entry, including its provenance, before any replay wire attempt. */
+    allowRestore: entry => typeof deny?.allowRestore !== "function" || deny.allowRestore(entry) === true,
+
     /** Whether the broker-gated assembly may mount the MCP bridge at all (fail-closed default: no). */
     allowsMcp: () => policy.allowMcp === true,
 
@@ -152,6 +162,9 @@ export function createMyFishBroker(options = {}) {
 
     /** Wire-facing deny check for direct client methods (addMessage/commit carry the session subject). */
     blocked: (query) => deny?.blocked?.(query) ?? false,
+
+    /** Server-side permit acquisition (null when the admission feature is off). */
+    permits,
   };
 }
 
@@ -163,6 +176,18 @@ export function createMyFishBroker(options = {}) {
  */
 export function createBrokerClient(broker, inner) {
   const refuse = (code) => ({ ok: false, status: 0, error: { code, message: `myfish broker denied: ${code}` } });
+  const permits = broker?.permits ?? null;
+  // R4/R5 closeout (package B): acquire the server-side permit for gated
+  // memory ops before the guard/wire. Admission failure leaves the header
+  // unset; the OpenViking fork's storage gate then denies the read (fail-closed),
+  // and unknown/authority paths never carry a permit.
+  async function permitHeaderFor(op, method, path, subject) {
+    if (permits === null) return {};
+    const family = permitFamilyFor(op, method, path);
+    if (family === null) return {};
+    const permitId = await permits.permitFor(subject, family);
+    return permitId ? { "X-MyFish-Permit": permitId } : {};
+  }
   // Status 0 is the queue's retryable class: the item stays pending and is re-checked later, unlike a closed denial.
   const refuseRetryable = (code) => ({ ok: false, status: 0, retryable: true, error: { code, message: `myfish broker deferred: ${code}`, details: { retryable: true } } });
   const guard = (kind, path, bytes, extra = {}, method = "GET") => {
@@ -201,7 +226,17 @@ export function createBrokerClient(broker, inner) {
     },
     async commitSession(sessionId, actorPeerId, options) {
       if (!guard("commit", `/api/v1/sessions/${sessionId}/commit`, 0, { subject: sessionId }, "POST")) return refuse("MYFISH_VIEW_DENIED");
-      return inner.commitSession(sessionId, actorPeerId, options);
+      // Package B: the queued commit's scope must match a durable server-side
+      // grant. The admission (and its extract/merge permit) goes out first;
+      // a refusal surfaces as a normal provider error and the queue keeps
+      // its fail-closed behavior.
+      let extraHeaders = {};
+      try {
+        extraHeaders = await permitHeaderFor("commit", "POST", `/api/v1/sessions/${sessionId}/commit`, sessionId);
+      } catch (error) {
+        return refuse("MYFISH_PERMIT_UNAVAILABLE");
+      }
+      return inner.commitSession(sessionId, actorPeerId, { ...options, extraHeaders });
     },
     async fetchJSON(path, init, options) {
       let nextInit = init;
@@ -225,9 +260,20 @@ export function createBrokerClient(broker, inner) {
         }
       }
       // Restore gate: a replayed/committed payload citing a denied source never reaches the wire.
-      if (broker.blocked({ op: operationOfCall("fetch", path, method), subject, body })) return refuse("MYFISH_RESTORE_DENIED");
+      const op = operationOfCall("fetch", path, method);
+      if (broker.blocked({ op, subject, body })) return refuse("MYFISH_RESTORE_DENIED");
       if (!guard("fetch", path, Buffer.byteLength(body, "utf8"), { subject, audience: options?.audience }, method)) {
         return refuse("MYFISH_VIEW_DENIED");
+      }
+      // Package B: gated memory surfaces carry the server-issued permit.
+      let permitExtra = {};
+      try {
+        permitExtra = await permitHeaderFor(op, method, path, subject);
+      } catch (error) {
+        return refuse("MYFISH_PERMIT_UNAVAILABLE");
+      }
+      if (Object.keys(permitExtra).length > 0) {
+        nextInit = { ...(nextInit ?? {}), headers: { ...(nextInit?.headers ?? {}), ...permitExtra } };
       }
       return inner.fetchJSON(path, nextInit, options);
     },

@@ -49,12 +49,13 @@ export class OpenVikingClient {
   async commitSession(sessionId, actorPeerId, options = {}) {
     const body = { keep_recent_count: 0 };
     if (options.memoryPolicy !== null && typeof options.memoryPolicy === "object") body.memory_policy = options.memoryPolicy;
+    // R4/R5 closeout (package B): the broker may attach a server-issued
+    // permit header; forward it verbatim onto the wire init.
+    const init = { method: "POST", body: JSON.stringify(body) };
+    if (options.extraHeaders && typeof options.extraHeaders === "object") init.headers = options.extraHeaders;
     return this.fetchJSON(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/commit`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-      },
+      init,
       { timeoutMs: options.timeoutMs ?? 30000, actorPeerId },
     );
   }

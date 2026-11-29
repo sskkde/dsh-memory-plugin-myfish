@@ -9,6 +9,7 @@ import { guardVikingUri, noticeVikingUri } from "./uri-guard.mjs";
 import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view.mjs";
 import { canonicalCapturePayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
 import { resolveMyFishActivation } from "./src/myfish/activation.mjs";
+import { createAuthorityPermits } from "./src/myfish/permit.mjs";
 import { sentDecisionFromAuthority } from "./src/myfish/sent-decision.mjs";
 
 export const name = "openviking-memory";
@@ -107,6 +108,28 @@ export function apply(ctx, input = {}) {
     }
     return decision === "pending" ? "pending" : "deny";
   };
+  // R4/R5 closeout (package B): server-side permit acquisition. Enabled only
+  // when the host input turns the admission feature on AND an authority is
+  // live; the OpenViking fork's storage gate then requires the permit for
+  // protected memory reads and Phase 2 commits. Off by default — plain
+  // deployments keep byte-identical upstream behavior.
+  const authorityPermits = myFish?.authorityAdmission === true && activation.isReady()
+    ? createAuthorityPermits({
+        authority: () => {
+          const candidate = myFish.authorityService ?? (typeof ctx?.get === "function" ? ctx.get("myFishMemoryAuthority") : undefined);
+          return candidate ?? null;
+        },
+        fetchJSON: null,
+        now: myFish.now,
+        log: (stage, data) => ctx?.logger?.debug?.(`myfish permit: ${stage} ${JSON.stringify(data ?? {})}`),
+      })
+    : null;
+  if (authorityPermits !== null) {
+    // The permit manager relays admissions over the same brokered client; the
+    // broker client does not exist yet at this point, so admission calls are
+    // issued through a late-bound fetch once the client is composed below.
+    authorityPermits.bindFetch(() => client);
+  }
   const broker = myFish ? createMyFishBroker({
     // The live gate re-resolves the authority per `has`, so a late-arriving `myFishMemoryAuthority` expands the
     // broker's allowed ops without re-applying. Its contents mirror the host policy (or the broker defaults).
@@ -132,9 +155,16 @@ export function apply(ctx, input = {}) {
       : null,
     captureReplay,
     now: myFish.now,
+    permits: authorityPermits,
   }) : null;
   const innerClient = new OpenVikingClient(config);
   const client = broker ? createBrokerClient(broker, innerClient) : innerClient;
+  if (authorityPermits !== null) {
+    // The 'authority' op stays inside the broker's allowed set only while the
+    // admission feature is on; the permit manager itself issues through the
+    // brokered client so every admission call passes the same view/deny gates.
+    authorityPermits.attachBrokerClient(() => client);
+  }
   const runtime = new OpenVikingRuntime(client, config, ctx.logger, cwd => (
     // Rebuild from the host input, not the config already merged for boot's cwd.
     // The shared loader preserves host/env precedence over workspace peers.

@@ -17,21 +17,44 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dequeue, listPending } from "../../shared/pending-queue.mjs";
 
+const UNAVAILABLE = "REVOCATION_LEDGER_UNAVAILABLE";
+const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const isId = value => typeof value === "string" && value.length > 0;
+const isGeneration = value => Number.isSafeInteger(value) && value >= 0;
+const isTime = value => typeof value === "string" && Number.isFinite(Date.parse(value));
+const dict = value => Object.assign(Object.create(null), value);
+
+function validState(raw) {
+  return raw?.schema_version === 1 && isRecord(raw.tombstones) && isRecord(raw.forgets)
+    && (raw.restore_watermark === null || (isRecord(raw.restore_watermark) && isTime(raw.restore_watermark.at)))
+    && Object.entries(raw.tombstones).every(([id, row]) => isId(id) && isRecord(row)
+      && isGeneration(row.generation) && isTime(row.at) && (row.forget_id === null || isId(row.forget_id)))
+    && Object.entries(raw.forgets).every(([id, row]) => isId(id) && isRecord(row) && row.forget_id === id
+      && Array.isArray(row.source_ids) && row.source_ids.length > 0 && row.source_ids.every(isId)
+      && isGeneration(row.generation) && isTime(row.deny_persisted_at) && isRecord(row.stages));
+}
+
 export function createRevocationLedger(stateDir, options = {}) {
   const path = join(stateDir, "myfish-revocation.json");
   const now = options.now ?? (() => new Date().toISOString());
-  let state = { schema_version: 1, tombstones: {}, restore_watermark: null, forgets: {} };
+  let state = { schema_version: 1, tombstones: dict(), restore_watermark: null, forgets: dict() };
   let hydrated = false;
+  let unhealthy = false;
 
   const hydrate = () => {
-    if (hydrated) return;
-    try {
-      const raw = JSON.parse(readFileSync(path, "utf8"));
-      if (raw?.schema_version === 1 && typeof raw.tombstones === "object") state = raw;
-    } catch {
-      /* first write creates the record */
+    if (!hydrated) {
+      try {
+        const raw = JSON.parse(readFileSync(path, "utf8"));
+        if (!validState(raw)) unhealthy = true;
+        else state = { ...raw, tombstones: dict(raw.tombstones), forgets: dict(raw.forgets) };
+      } catch (error) {
+        // A genuinely new namespace starts empty. Corruption, wrong schema and other read errors
+        // are not an empty deny set. Keep the original bytes and refuse until a trusted recovery/restart.
+        if (error?.code !== "ENOENT") unhealthy = true;
+      }
+      hydrated = true;
     }
-    hydrated = true;
+    return !unhealthy;
   };
 
   const persist = () => {
@@ -42,19 +65,31 @@ export function createRevocationLedger(stateDir, options = {}) {
   };
 
   const record = () => {
-    hydrate();
+    if (!hydrate()) throw new Error(UNAVAILABLE);
     return state;
+  };
+
+  const persistSafely = () => {
+    try {
+      persist();
+    } catch (error) {
+      // A process that failed to commit its latest authority cannot continue granting memory access.
+      unhealthy = true;
+      throw error;
+    }
   };
 
   return {
     /** Deny-first durable write: tombstones land on disk BEFORE any consumer is unblocked. */
     persistDeny(sourceIds, generation, forgetId) {
-      if (!Array.isArray(sourceIds) || sourceIds.length === 0 || !Number.isSafeInteger(generation) || generation < 0) {
+      if (!Array.isArray(sourceIds) || sourceIds.length === 0 || !sourceIds.every(isId) || !isGeneration(generation)
+        || (forgetId !== undefined && !isId(forgetId))) {
         return { ok: false, code: "DENY_REQUEST_INVALID" };
       }
       try {
         record();
         const at = now();
+        if (!isTime(at)) return { ok: false, code: "DENY_REQUEST_INVALID" };
         for (const id of sourceIds) {
           const known = state.tombstones[id];
           if (known === undefined || generation > known.generation) {
@@ -70,7 +105,7 @@ export function createRevocationLedger(stateDir, options = {}) {
             stages: { ledger: "done", pending_queue: "pending" },
           };
         }
-        persist();
+        persistSafely();
         return { ok: true, tombstones: { ...state.tombstones }, forget: forgetId === undefined ? null : state.forgets[forgetId] };
       } catch (error) {
         // A failed durable deny leaves the caller blocked; nothing is "done".
@@ -80,7 +115,9 @@ export function createRevocationLedger(stateDir, options = {}) {
 
     /** Provider-front deny check used by the broker's view gate. */
     blocked({ op, subject, body }) {
-      const current = record();
+      if (op === "health" || op === "status") return null;
+      if (!hydrate()) return { code: UNAVAILABLE };
+      const current = state;
       // Writes (direct or replayed) carrying a denied source id stay blocked; the tombstone is the authority.
       if (op === "capture.write" || op === "commit") {
         const haystack = typeof body === "string" && body.length > 0 ? `${body}\n${subject ?? ""}` : String(subject ?? "");
@@ -100,12 +137,16 @@ export function createRevocationLedger(stateDir, options = {}) {
 
     /** Marks the pending-queue stage of a forget done (after its purge ran). */
     markForgetStage(forgetId, stage, value) {
-      record();
+      if (!hydrate()) return { ok: false, code: UNAVAILABLE };
       const forget = state.forgets[forgetId];
       if (forget === undefined) return { ok: false, code: "FORGET_UNKNOWN" };
-      forget.stages[stage] = value;
-      persist();
-      return { ok: true, stages: { ...forget.stages } };
+      try {
+        forget.stages = { ...forget.stages, [stage]: value };
+        persistSafely();
+        return { ok: true, stages: { ...forget.stages } };
+      } catch {
+        return { ok: false, code: UNAVAILABLE };
+      }
     },
 
     forget(forgetId) {
@@ -117,6 +158,7 @@ export function createRevocationLedger(stateDir, options = {}) {
      * cleanup, idempotent; a failure leaves the stage pending, never "done").
      */
     async purgePendingForDenied(shouldDenyPayload) {
+      if (!hydrate()) return { ok: false, code: UNAVAILABLE };
       const pending = await listPending();
       const purged = [];
       for (const item of pending) {
@@ -135,15 +177,23 @@ export function createRevocationLedger(stateDir, options = {}) {
      * watermark records how far confirmed restore checks have reached.
      */
     allowRestore(entry) {
-      const current = record();
-      return shouldDenyPayloadFor(entry, current.tombstones) === false;
+      return hydrate() && isRecord(entry) && shouldDenyPayloadFor(entry, state.tombstones) === false;
     },
 
     advanceRestoreWatermark(at) {
-      record();
-      state.restore_watermark = { at: at ?? now() };
-      persist();
-      return { ok: true, watermark: { ...state.restore_watermark } };
+      if (!hydrate()) return { ok: false, code: UNAVAILABLE };
+      const instant = at ?? now();
+      if (!isTime(instant)) return { ok: false, code: "RESTORE_WATERMARK_INVALID" };
+      if (state.restore_watermark !== null && Date.parse(instant) < Date.parse(state.restore_watermark.at)) {
+        return { ok: false, code: "RESTORE_WATERMARK_STALE" };
+      }
+      try {
+        state.restore_watermark = { at: instant };
+        persistSafely();
+        return { ok: true, watermark: { ...state.restore_watermark } };
+      } catch {
+        return { ok: false, code: UNAVAILABLE };
+      }
     },
 
     snapshot() {
