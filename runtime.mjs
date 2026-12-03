@@ -142,7 +142,9 @@ export class OpenVikingRuntime {
     }
     await this.refreshPendingState(state);
     const profile = await buildProfileBlock(
-      (path, init, options) => this.client.fetchJSON(path, init, options),
+      // The permit manager keys the authority lookup by the ACTUAL DSH session
+      // id; the OV id on the wire and the actor peer are not identities.
+      (path, init, options) => this.client.fetchJSON(path, init, { ...(options ?? {}), dshSessionId: state.dshSessionId }),
       state.config.profileTokenBudget,
       state.config.peerId,
       { ...state.config, memoryPeerId: state.memoryPeerId, ...(state.memoryPeerId ? { skillCatalog: false } : {}) },
@@ -179,7 +181,9 @@ export class OpenVikingRuntime {
     const query = promptText(messages);
     if (!query || query.length < state.config.minQueryLength) return null;
     const block = await buildRecallBlock(
-      (path, init, options) => this.client.fetchJSON(path, init, options),
+      // Same binding as profile: permit lookups use the actual DSH session id,
+      // never the derived OV session id or the actor peer.
+      (path, init, options) => this.client.fetchJSON(path, init, { ...(options ?? {}), dshSessionId: state.dshSessionId }),
       state.config,
       query,
       {
@@ -325,7 +329,7 @@ export class OpenVikingRuntime {
     const response = await this.client.commitSession(
       state.ovSessionId,
       state.config.peerId,
-      { memoryPolicy: state.memoryPolicy },
+      { memoryPolicy: state.memoryPolicy, dshSessionId: state.dshSessionId },
     );
     this.log("commit", {
       sessionId: state.ovSessionId,
@@ -446,7 +450,7 @@ export class OpenVikingRuntime {
         const response = await this.client.commitSession(
           state.ovSessionId,
           state.config.peerId,
-          { timeoutMs: Math.min(3000, Number(state.config.requestTimeoutMs) || 3000), memoryPolicy: state.memoryPolicy },
+          { timeoutMs: Math.min(3000, Number(state.config.requestTimeoutMs) || 3000), memoryPolicy: state.memoryPolicy, dshSessionId: state.dshSessionId },
         );
         this.log("shutdown_commit", {
           sessionId: state.ovSessionId,
@@ -593,10 +597,17 @@ export class OpenVikingRuntime {
             this.heldKeys.add(entry?.dedupKey || filename);
             this.log("pending_held", { type: entry?.type, sessionId: entry?.sessionId, reason, filename });
           },
+          // The queue entry carries the ORIGINAL DSH session id: that is the
+          // key for the permit lookup (authorized entries are always scoped,
+          // so no actor view may be inferred from the boot-time workspace peer).
+          entryOptions: entry => ({
+            dshSessionId: typeof entry?.dshSessionId === "string" ? entry.dshSessionId : "",
+            actorPeerId: "",
+          }),
         }
       : options;
     const result = await replayPending(
-      (path, init) => this.client.fetchJSON(path, init),
+      (path, init, transportOptions) => this.client.fetchJSON(path, init, transportOptions),
       (stage, data) => this.log(stage, data),
       settings,
     );
@@ -635,6 +646,17 @@ export class OpenVikingRuntime {
     if (this.drainRunning) return;
     this.drainRunning = true;
     try {
+      // Strict v2 withdrawals are relayed on this bounded tick even when the
+      // user never reads or the pending queue is empty. The relay keeps its
+      // own single-flight/state; a failure closes strict permits and retries
+      // on the next tick without logging provider detail.
+      if (typeof this.hooks?.authoritySync === "function") {
+        try {
+          await this.hooks.authoritySync();
+        } catch {
+          this.log("authority_sync_error", {});
+        }
+      }
       const pending = await listPending();
       if (pending.length > 0) {
         const health = await this.client.healthResult();

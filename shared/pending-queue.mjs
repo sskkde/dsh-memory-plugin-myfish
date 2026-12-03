@@ -406,6 +406,10 @@ export async function cleanStale() {
  * @param {Function} [options.authorizeEntry] - replay-time authorization gate;
  *   receives a queue entry and returns `{ allow: boolean, payload?: object }`.
  *   A disallowed entry is held in the queue without consuming retries.
+ * @param {Function} [options.entryOptions] - per-entry transport options for
+ *   the caller's fetchJSON (third argument). Hosts use this to hand the
+ *   original DSH session id / scoped actor to the client without editing the
+ *   queued payload. Unset keeps the upstream two-argument call.
  * @param {boolean} [options.consumeRetries=true] - when false, retryable
  *   failures release their claim instead of incrementing the retry count, so
  *   a background drainer can keep retrying a transient failure without
@@ -481,13 +485,20 @@ export async function replayPending(fetchJSON, log, options = {}) {
     let res;
     try {
       const encodedSid = encodeURIComponent(entry.sessionId);
+      // DSH-my-fish: the host may bind per-entry transport metadata (the
+      // original DSH session id for server-side permit lookup). It is never
+      // merged into the queued payload.
+      const entryOptions = typeof options.entryOptions === "function" ? options.entryOptions(entry) : undefined;
+      const send = entryOptions === undefined
+        ? (path, init) => fetchJSON(path, init)
+        : (path, init) => fetchJSON(path, init, entryOptions);
       if (entry.type === "addMessage") {
-        res = await fetchJSON(`/api/v1/sessions/${encodedSid}/messages`, {
+        res = await send(`/api/v1/sessions/${encodedSid}/messages`, {
           method: "POST",
           body: JSON.stringify(replayPayload),
         });
       } else if (entry.type === "commitSession") {
-        res = await fetchJSON(`/api/v1/sessions/${encodedSid}/commit`, {
+        res = await send(`/api/v1/sessions/${encodedSid}/commit`, {
           method: "POST",
           body: JSON.stringify(replayPayload || {}),
         });

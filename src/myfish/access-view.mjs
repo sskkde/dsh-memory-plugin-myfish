@@ -178,15 +178,31 @@ export function createBrokerClient(broker, inner) {
   const refuse = (code) => ({ ok: false, status: 0, error: { code, message: `myfish broker denied: ${code}` } });
   const permits = broker?.permits ?? null;
   // R4/R5 closeout (package B): acquire the server-side permit for gated
-  // memory ops before the guard/wire. Admission failure leaves the header
-  // unset; the OpenViking fork's storage gate then denies the read (fail-closed),
-  // and unknown/authority paths never carry a permit.
-  async function permitHeaderFor(op, method, path, subject) {
+  // memory ops before the guard/wire. The lookup is keyed by the ACTUAL DSH
+  // session id (its own authority tuple), never by the OV session id or by the
+  // peer/request identity on the wire. Unknown/authority paths never carry a
+  // permit.
+  //
+  // With the feature enabled this is fail-closed BEFORE the wire: a missing
+  // permit refuses the call instead of sending a headerless request that only
+  // a misconfigured server would let through. With the feature off (permits
+  // null) the behaviour is byte-identical to upstream: no header, no gate.
+  async function permitHeaderFor(op, method, path, dshSessionId) {
     if (permits === null) return {};
     const family = permitFamilyFor(op, method, path);
     if (family === null) return {};
-    const permitId = await permits.permitFor(subject, family);
-    return permitId ? { "X-MyFish-Permit": permitId } : {};
+    const permitId = typeof dshSessionId === "string" && dshSessionId !== ""
+      ? await permits.permitFor(dshSessionId, family)
+      : null;
+    if (permitId === null) throw new Error("MYFISH_PERMIT_UNAVAILABLE");
+    return { "X-MyFish-Permit": permitId };
+  }
+
+  /** Remove the internal DSH session id before a request reaches the transport. */
+  function withoutSessionBinding(options) {
+    if (options === null || typeof options !== "object" || !("dshSessionId" in options)) return options;
+    const { dshSessionId: _dshSessionId, ...rest } = options;
+    return rest;
   }
   // Status 0 is the queue's retryable class: the item stays pending and is re-checked later, unlike a closed denial.
   const refuseRetryable = (code) => ({ ok: false, status: 0, retryable: true, error: { code, message: `myfish broker deferred: ${code}`, details: { retryable: true } } });
@@ -228,15 +244,15 @@ export function createBrokerClient(broker, inner) {
       if (!guard("commit", `/api/v1/sessions/${sessionId}/commit`, 0, { subject: sessionId }, "POST")) return refuse("MYFISH_VIEW_DENIED");
       // Package B: the queued commit's scope must match a durable server-side
       // grant. The admission (and its extract/merge permit) goes out first;
-      // a refusal surfaces as a normal provider error and the queue keeps
-      // its fail-closed behavior.
+      // the admission is looked up by the actual DSH session id carried in
+      // the options, never by the derived OV session id on the wire path.
       let extraHeaders = {};
       try {
-        extraHeaders = await permitHeaderFor("commit", "POST", `/api/v1/sessions/${sessionId}/commit`, sessionId);
+        extraHeaders = await permitHeaderFor("commit", "POST", `/api/v1/sessions/${sessionId}/commit`, options?.dshSessionId);
       } catch (error) {
         return refuse("MYFISH_PERMIT_UNAVAILABLE");
       }
-      return inner.commitSession(sessionId, actorPeerId, { ...options, extraHeaders });
+      return inner.commitSession(sessionId, actorPeerId, { ...withoutSessionBinding(options), extraHeaders });
     },
     async fetchJSON(path, init, options) {
       let nextInit = init;
@@ -265,17 +281,19 @@ export function createBrokerClient(broker, inner) {
       if (!guard("fetch", path, Buffer.byteLength(body, "utf8"), { subject, audience: options?.audience }, method)) {
         return refuse("MYFISH_VIEW_DENIED");
       }
-      // Package B: gated memory surfaces carry the server-issued permit.
+      // Package B: gated memory surfaces carry the server-issued permit,
+      // looked up by the actual DSH session id in the call options (never
+      // forwarded to the transport as an identity).
       let permitExtra = {};
       try {
-        permitExtra = await permitHeaderFor(op, method, path, subject);
+        permitExtra = await permitHeaderFor(op, method, path, options?.dshSessionId);
       } catch (error) {
         return refuse("MYFISH_PERMIT_UNAVAILABLE");
       }
       if (Object.keys(permitExtra).length > 0) {
         nextInit = { ...(nextInit ?? {}), headers: { ...(nextInit?.headers ?? {}), ...permitExtra } };
       }
-      return inner.fetchJSON(path, nextInit, options);
+      return inner.fetchJSON(path, nextInit, withoutSessionBinding(options));
     },
   };
 }

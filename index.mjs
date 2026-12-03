@@ -10,6 +10,7 @@ import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view
 import { canonicalCapturePayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
 import { resolveMyFishActivation } from "./src/myfish/activation.mjs";
 import { createAuthorityPermits } from "./src/myfish/permit.mjs";
+import { createStrictAuthority, normalizeSubjectBinding } from "./src/myfish/strict-authority.mjs";
 import { sentDecisionFromAuthority } from "./src/myfish/sent-decision.mjs";
 
 export const name = "openviking-memory";
@@ -108,28 +109,41 @@ export function apply(ctx, input = {}) {
     }
     return decision === "pending" ? "pending" : "deny";
   };
+  // The wire identity the server will verify: trusted mode sends
+  // X-OpenViking-User from `config.user` (shared/ov-http.mjs). In api_key mode
+  // the key-to-user mapping is server-side only, so no subject can be proven.
+  const verifiedSubjectOf = () => (
+    config.authMode === "trusted" && config.sendIdentityHeaders === true
+      && typeof config.user === "string" && config.user !== ""
+      ? config.user
+      : null
+  );
   // R4/R5 closeout (package B): server-side permit acquisition. Enabled only
-  // when the host input turns the admission feature on AND an authority is
-  // live; the OpenViking fork's storage gate then requires the permit for
-  // protected memory reads and Phase 2 commits. Off by default — plain
+  // when the host input turns the admission feature on. The manager is built
+  // even while the SA authority has not arrived yet: its authority resolver is
+  // the live shape gate (`activation.resolveAuthority`), so a late registration
+  // starts admitting without a re-apply or restart. Off by default — plain
   // deployments keep byte-identical upstream behavior.
-  const authorityPermits = myFish?.authorityAdmission === true && activation.isReady()
+  //
+  // v2 strict mode is requested ONLY by the explicit deployment input
+  // `myFish.authoritySubjectBinding`. When present it must validate, otherwise
+  // strict permits stay closed (no v1 fallback): the mapping is never inferred
+  // from environment, request body, model output or the owner id itself.
+  const subjectBindingRequested = myFish?.authorityAdmission === true
+    && myFish?.authoritySubjectBinding !== undefined;
+  const subjectBinding = subjectBindingRequested
+    ? normalizeSubjectBinding(myFish.authoritySubjectBinding)
+    : null;
+  const authorityPermits = myFish?.authorityAdmission === true
     ? createAuthorityPermits({
-        authority: () => {
-          const candidate = myFish.authorityService ?? (typeof ctx?.get === "function" ? ctx.get("myFishMemoryAuthority") : undefined);
-          return candidate ?? null;
-        },
+        authority: () => activation.resolveAuthority?.() ?? null,
+        verifiedSubject: verifiedSubjectOf,
+        strictRequired: subjectBindingRequested,
         fetchJSON: null,
         now: myFish.now,
         log: (stage, data) => ctx?.logger?.debug?.(`myfish permit: ${stage} ${JSON.stringify(data ?? {})}`),
       })
     : null;
-  if (authorityPermits !== null) {
-    // The permit manager relays admissions over the same brokered client; the
-    // broker client does not exist yet at this point, so admission calls are
-    // issued through a late-bound fetch once the client is composed below.
-    authorityPermits.bindFetch(() => client);
-  }
   const broker = myFish ? createMyFishBroker({
     // The live gate re-resolves the authority per `has`, so a late-arriving `myFishMemoryAuthority` expands the
     // broker's allowed ops without re-applying. Its contents mirror the host policy (or the broker defaults).
@@ -165,12 +179,34 @@ export function apply(ctx, input = {}) {
     // brokered client so every admission call passes the same view/deny gates.
     authorityPermits.attachBrokerClient(() => client);
   }
+  // v2 strict authority: status/withdraw/admission all relay through the same
+  // brokered client. Invalid bindings leave the manager strict-required but
+  // unattached, which refuses every strict permit (fail closed).
+  let strictAuthority = null;
+  if (subjectBindingRequested) {
+    if (subjectBinding === null) {
+      ctx?.logger?.warn?.("openviking-memory: myFish.authoritySubjectBinding is invalid; strict memory permits are closed");
+    } else {
+      strictAuthority = createStrictAuthority({
+        authority: () => activation.resolveAuthority?.() ?? null,
+        binding: subjectBinding,
+        verifiedSubject: verifiedSubjectOf,
+        log: (stage, data) => ctx?.logger?.debug?.(`myfish authority: ${stage} ${JSON.stringify(data ?? {})}`),
+      });
+      strictAuthority.attachClient(() => client);
+      authorityPermits.attachStrict(strictAuthority);
+    }
+  }
   const runtime = new OpenVikingRuntime(client, config, ctx.logger, cwd => (
     // Rebuild from the host input, not the config already merged for boot's cwd.
     // The shared loader preserves host/env precedence over workspace peers.
     resolveConfig(input, process.env, cwd).effectivePeer
   ), broker, {
     reduceToDeliveryMetadata,
+    // The bounded pending drainer also drives the strict withdrawal relay,
+    // independent of user reads. A failure only closes strict permits; the
+    // next tick retries.
+    authoritySync: strictAuthority === null ? null : () => strictAuthority.sync("drain"),
     resolveMemoryScope: sessionId => activation.resolveAuthority?.()?.memoryScopeOfSession?.(sessionId) ?? null,
     resolveMemberId: (_sessionId, event) => {
       try {
