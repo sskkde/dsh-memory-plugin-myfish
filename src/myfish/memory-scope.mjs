@@ -25,10 +25,18 @@ export function normalizeMemoryScope(raw) {
     return Object.freeze({ kind: "none" });
   }
   if (!raw.allow_self && raw.peer_ids.length === 0) return Object.freeze({ kind: "none" });
+  const allowRead = raw.allow_read === undefined ? true : raw.allow_read;
+  const allowCapture = raw.allow_capture === undefined ? true : raw.allow_capture;
+  if (typeof allowRead !== "boolean" || typeof allowCapture !== "boolean") {
+    return Object.freeze({ kind: "none" });
+  }
+  if (!allowRead && !allowCapture) return Object.freeze({ kind: "none" });
   return Object.freeze({
     kind: "scoped",
     allow_self: raw.allow_self,
     peer_ids: Object.freeze([...raw.peer_ids]),
+    allow_read: allowRead,
+    allow_capture: allowCapture,
   });
 }
 
@@ -49,6 +57,9 @@ export function memoryPolicyFor(scope) {
  * even if the authority has not registered that Session yet.
  */
 export function sessionMemoryScope(session, resolve) {
+  if (session?.header?.origin === "subagent") {
+    return Object.freeze({ kind: "none" });
+  }
   if (session?.header?.agentPreset === "dsh-superagent-worker") {
     return Object.freeze({ kind: "none" });
   }

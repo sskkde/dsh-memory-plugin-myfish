@@ -21,6 +21,8 @@ test("group scope normalizes to one explicit peer and a peer-only policy", () =>
     kind: "scoped",
     allow_self: false,
     peer_ids: ["qq-group-20001"],
+    allow_read: true,
+    allow_capture: true,
   });
   assert.deepEqual(memoryPolicyFor(scope), {
     self: { enabled: false },
@@ -90,7 +92,7 @@ test("worker preset and task scope are disabled; unregistered stays upstream onl
   assert.deepEqual(sessionMemoryScope({ id: "s" }, () => ({ kind: "none" })), { kind: "none" });
   assert.equal(sessionMemoryScope({ id: "s" }, () => null), null);
   assert.deepEqual(sessionMemoryScope({ id: "s" }, () => ({ kind: "scoped", allow_self: false, peer_ids: ["qq-group-1"] })), {
-    kind: "scoped", allow_self: false, peer_ids: ["qq-group-1"],
+    kind: "scoped", allow_self: false, peer_ids: ["qq-group-1"], allow_read: true, allow_capture: true,
   });
   // Upstream plugin (no myfish broker): an unregistered Session has no scope at all.
   assert.equal(effectiveMemoryScope({ id: "s" }, () => null, false), null);
@@ -105,7 +107,9 @@ test("missing authority after scoping fails closed instead of falling back", () 
   assert.deepEqual(refreshedMemoryScope(scoped, null), { kind: "none" });
   assert.deepEqual(refreshedMemoryScope(scoped, undefined), { kind: "none" });
   assert.equal(refreshedMemoryScope(null, null), null);
-  assert.deepEqual(refreshedMemoryScope(scoped, scoped), scoped);
+  assert.deepEqual(refreshedMemoryScope(scoped, scoped), {
+    ...scoped, allow_read: true, allow_capture: true,
+  });
   // Myfish active: a still-unregistered Session is disabled on refresh too.
   assert.deepEqual(refreshedEffectiveScope(null, null, true), { kind: "none" });
   assert.equal(refreshedEffectiveScope(null, null, false), null);

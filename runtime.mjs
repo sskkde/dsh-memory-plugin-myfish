@@ -52,12 +52,15 @@ export class OpenVikingRuntime {
       },
       cwd,
     });
+    const hardBlocked = session?.header?.origin === "subagent"
+      || session?.header?.agentPreset === "dsh-superagent-worker";
     const scope = effectiveMemoryScope(session, id => this.hooks?.resolveMemoryScope?.(id) ?? null, this.broker !== null);
     const memoryPeerId = scope?.kind === "scoped" && scope.peer_ids.length > 0 ? scope.peer_ids[0] : "";
     state = {
       dshSessionId: String(session.id),
       ovSessionId: deriveDshSessionId(session.id),
       agentPreset: session.header?.agentPreset,
+      hardBlocked,
       upstreamPeerId: peer.peerId,
       upstreamLegacyPeerId: peer.legacyPeerId,
       // A scoped session must not use the actor-peer view: it always includes
@@ -87,12 +90,15 @@ export class OpenVikingRuntime {
 
   refreshScope(state) {
     const raw = this.hooks?.resolveMemoryScope?.(state.dshSessionId) ?? null;
-    const next = refreshedEffectiveScope(state.memoryScope, raw, this.broker !== null);
+    const next = state.hardBlocked === true
+      ? Object.freeze({ kind: "none" })
+      : refreshedEffectiveScope(state.memoryScope, raw, this.broker !== null);
     if (JSON.stringify(next) === JSON.stringify(state.memoryScope)) return state;
     state.memoryScope = next;
     state.memoryPeerId = next?.kind === "scoped" && next.peer_ids.length > 0 ? next.peer_ids[0] : "";
     state.memoryPolicy = memoryPolicyFor(next);
     state.disabled = next?.kind === "none";
+    if (state.disabled || next?.allow_capture === false) state.commitOwed = null;
     state.config.peerId = next ? "" : state.upstreamPeerId;
     state.config.legacyPeerId = next ? "" : state.upstreamLegacyPeerId;
     state.ready = false;
@@ -135,34 +141,36 @@ export class OpenVikingRuntime {
       state.initializationRetryable = isRetryableFailure(ensured);
       return state;
     }
-    // Replay is a write, so it stays behind the same toggle: a backlog queued
-    // while capture was on waits for a session that still writes.
-    if (isCaptureEnabled(state.config)) {
+    if (isCaptureEnabled(state.config) && state.memoryScope?.allow_capture !== false) {
       await this.replayPendingQueue();
     }
     await this.refreshPendingState(state);
-    const profile = await buildProfileBlock(
-      // The permit manager keys the authority lookup by the ACTUAL DSH session
-      // id; the OV id on the wire and the actor peer are not identities.
-      (path, init, options) => this.client.fetchJSON(path, init, { ...(options ?? {}), dshSessionId: state.dshSessionId }),
-      state.config.profileTokenBudget,
-      state.config.peerId,
-      { ...state.config, memoryPeerId: state.memoryPeerId, ...(state.memoryPeerId ? { skillCatalog: false } : {}) },
-    );
-    state.profileBlock = profile?.block
-      ? [
-          '<openviking-context source="profile">',
-          profile.block,
-          "</openviking-context>",
-        ].join("\n")
-      : "";
+    if (state.memoryScope?.allow_read === false) {
+      state.profileBlock = "";
+    } else {
+      const profile = await buildProfileBlock(
+        // The permit manager keys the authority lookup by the ACTUAL DSH session
+        // id; the OV id on the wire and the actor peer are not identities.
+        (path, init, options) => this.client.fetchJSON(path, init, { ...(options ?? {}), dshSessionId: state.dshSessionId }),
+        state.config.profileTokenBudget,
+        state.config.peerId,
+        { ...state.config, memoryPeerId: state.memoryPeerId, ...(state.memoryPeerId ? { skillCatalog: false } : {}) },
+      );
+      state.profileBlock = profile?.block
+        ? [
+            '<openviking-context source="profile">',
+            profile.block,
+            "</openviking-context>",
+          ].join("\n")
+        : "";
+    }
     state.ready = true;
     return state;
   }
 
   async profileMessage(agent) {
     const state = this.refreshScope(this.stateFor(agent.session));
-    if (state.disabled) return null;
+    if (state.disabled || state.memoryScope?.allow_read === false) return null;
     await this.ensureState(state);
     if (!state.ready || !state.profileBlock || state.profileDelivered) return null;
     if (hasStartupProfile(agent)) {
@@ -175,7 +183,7 @@ export class OpenVikingRuntime {
 
   async recallMessage(agent, messages) {
     const state = this.refreshScope(this.stateFor(agent.session));
-    if (state.disabled) return null;
+    if (state.disabled || state.memoryScope?.allow_read === false) return null;
     await this.ensureState(state);
     if (state.disabled || !state.ready || !isRecallEnabled(state.config)) return null;
     const query = promptText(messages);
@@ -200,7 +208,7 @@ export class OpenVikingRuntime {
 
   capture(session, event) {
     const state = this.refreshScope(this.stateFor(session));
-    if (state.disabled) return;
+    if (state.disabled || state.memoryScope?.allow_capture === false) return;
     if (!isCaptureEnabled(state.config)) return;
     let payload = captureEvent(event, state.config, state.toolNames);
     if (!payload) return;
@@ -275,7 +283,10 @@ export class OpenVikingRuntime {
   maybeCommit(session, event) {
     if (event.type !== "turn/end") return;
     const state = this.refreshScope(this.stateFor(session));
-    if (state.disabled) return;
+    if (state.disabled || state.memoryScope?.allow_capture === false) {
+      state.commitOwed = null;
+      return;
+    }
     if (!isCaptureEnabled(state.config)) return;
     this.enqueueWrite(state, async () => {
       if (state.hasPendingWrites) {
@@ -313,6 +324,7 @@ export class OpenVikingRuntime {
    */
   async commitTurn(state, threshold) {
     state.commitOwed = null;
+    if (state.disabled || state.memoryScope?.allow_capture === false || !isCaptureEnabled(state.config)) return false;
     const metadata = await this.client.getSession(
       state.ovSessionId,
       state.config.peerId,
@@ -358,11 +370,11 @@ export class OpenVikingRuntime {
       return;
     }
     this.refreshScope(state);
-    if (state.disabled || !isCaptureEnabled(state.config)) {
+    if (state.disabled || state.memoryScope?.allow_capture === false || !isCaptureEnabled(state.config)) {
       state.commitOwed = null;
       this.log("commit_owed_dropped", {
         sessionId: state.ovSessionId,
-        reason: state.disabled ? "scope_revoked" : "capture_disabled",
+        reason: state.disabled ? "scope_revoked" : state.memoryScope?.allow_capture === false ? "capture_not_allowed" : "capture_disabled",
       });
       return;
     }
@@ -391,11 +403,14 @@ export class OpenVikingRuntime {
       }
       // Initialization re-reads the authority and can replay the queue itself.
       this.refreshScope(state);
-      if (state.disabled || state.dshSessionId !== owed.dshSessionId || !sameScope(owed.memoryScope, state.memoryScope)) {
+      if (state.disabled || state.memoryScope?.allow_capture === false
+        || state.dshSessionId !== owed.dshSessionId || !sameScope(owed.memoryScope, state.memoryScope)) {
         state.commitOwed = null;
         this.log("commit_owed_dropped", {
           sessionId: state.ovSessionId,
-          reason: "scope_or_generation_changed",
+          reason: state.disabled || state.memoryScope?.allow_capture === false
+            ? "capture_not_allowed"
+            : "scope_or_generation_changed",
         });
         return;
       }
@@ -439,8 +454,9 @@ export class OpenVikingRuntime {
     }
     if (state.disposing) return state.disposing;
     state.disposing = (async () => {
+      this.refreshScope(state);
       this.enqueueWrite(state, async () => {
-        if (!isCaptureEnabled(state.config)) return;
+        if (state.disabled || state.memoryScope?.allow_capture === false || !isCaptureEnabled(state.config)) return;
         const commitPayload = { keep_recent_count: 0, memory_policy: state.memoryPolicy };
         if (state.hasPendingWrites) {
           await this.enqueueFinalCommit(state, commitPayload);
