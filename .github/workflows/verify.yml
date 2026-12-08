@@ -1,0 +1,104 @@
+name: verify
+
+# Syntax/version checks, MyFish memory plugin test suite and deployable tarball.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DSH_RUNTIME_VERSION: 0.2.1-rc.2
+
+jobs:
+  verify:
+    name: check + tests + pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve runtime path
+        id: paths
+        run: |
+          set -euo pipefail
+          runtime="$(realpath -m "$GITHUB_WORKSPACE/..")/dsh-runtime-021rc2"
+          printf 'runtime=%s\n' "$runtime" >> "$GITHUB_OUTPUT"
+          printf 'RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+
+      - name: Restore DSH runtime
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.paths.outputs.runtime }}
+          key: dsh-runtime-${{ runner.os }}-${{ env.DSH_RUNTIME_VERSION }}-v1
+
+      - name: Install DSH runtime
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNTIME_DIR"
+          npm install --prefix "$RUNTIME_DIR" --no-audit --no-fund --loglevel=error \
+            "@deepseek-ai/dsh@${DSH_RUNTIME_VERSION}"
+
+      - name: Link DSH peer packages
+        run: |
+          set -euo pipefail
+          mkdir -p node_modules/@deepseek-ai
+          for pkg in dsh-llm dsh-mcp-client dsh-skill-filesystem; do
+            target="$RUNTIME_DIR/node_modules/@deepseek-ai/$pkg"
+            if [ ! -e "$target" ]; then
+              echo "::error::missing runtime peer package: @deepseek-ai/$pkg"
+              exit 1
+            fi
+            ln -sfn "$target" "node_modules/@deepseek-ai/$pkg"
+          done
+
+      - name: Syntax and version check
+        run: npm run check
+
+      - name: MyFish tests
+        run: node --test tests/myfish-*.test.mjs
+
+      - name: Pack tarball
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          npm pack --pack-destination artifacts > /dev/null
+          sha256sum artifacts/*.tgz | tee artifacts/sha256sum.txt
+          {
+            echo '### dsh-memory-plugin artifact'
+            echo ''
+            echo '```'
+            cat artifacts/sha256sum.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-memory-plugin-${{ github.sha }}
+          path: |
+            artifacts/*.tgz
+            artifacts/sha256sum.txt
+          retention-days: 14
+          if-no-files-found: error
