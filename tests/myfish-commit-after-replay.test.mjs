@@ -103,7 +103,7 @@ function recordingInner() {
   return inner;
 }
 
-function createScenario({ tokenThreshold = 1000, pendingTokens = 5000 } = {}) {
+function createScenario({ tokenThreshold = 1000, pendingTokens = 5000, turnThreshold } = {}) {
   const root = mkdtempSync(join(tmpdir(), "myfish-owed-"));
   const pendingDir = join(root, "pending");
   const previousDir = process.env.OPENVIKING_PENDING_DIR;
@@ -147,6 +147,7 @@ function createScenario({ tokenThreshold = 1000, pendingTokens = 5000 } = {}) {
   });
   const client = createBrokerClient(broker, inner);
   const config = { ...resolveConfig({}), commitTokenThreshold: tokenThreshold };
+  if (turnThreshold !== undefined) config.commitTurnThreshold = turnThreshold;
   const runtime = new OpenVikingRuntime(
     client,
     config,
@@ -510,6 +511,41 @@ test("an authorization-held entry neither blocks the pending gate nor commits; i
     assert.equal(quarantine.length, 1, "the held entry is moved out of the replay queue");
     const record = JSON.parse(readFileSync(join(scenario.pendingDir, "quarantine", quarantine[0]), "utf8"));
     assert.equal(record.quarantine.reason, "missing_provenance");
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test("commitTurnThreshold forces a commit after the configured number of turns", async () => {
+  const scenario = createScenario({ tokenThreshold: 20000, pendingTokens: 100, turnThreshold: 2 });
+  try {
+    scenario.runtime.maybeCommit(scenario.session, { type: "turn/end" });
+    await scenario.flush();
+    assert.equal(commits(scenario).length, 0, "the first turn commits nothing");
+
+    scenario.runtime.maybeCommit(scenario.session, { type: "turn/end" });
+    await scenario.flush();
+    assert.equal(commits(scenario).length, 1, "the second turn forces the commit by turn count");
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test("an owed commit forced by commitTurnThreshold commits once after replay", async () => {
+  const scenario = createScenario({ tokenThreshold: 20000, pendingTokens: 100, turnThreshold: 1 });
+  try {
+    await deferAssistant(scenario, "msg-a-turn");
+    scenario.runtime.maybeCommit(scenario.session, { type: "turn/end" });
+    await scenario.flush();
+    assert.equal(commits(scenario).length, 0, "the queued assistant capture still defers the commit");
+    const state = scenario.runtime.states.get(scenario.session.id);
+    assert.equal(state.commitOwed?.force, true, "the owed commit records the turn-threshold force");
+
+    scenario.setSent(true);
+    await scenario.runtime.replayPendingQueue({ consumeRetries: false });
+    await scenario.flush();
+    assert.equal(commits(scenario).length, 1, "the owed forced commit runs exactly once after replay");
+    assert.equal(state.commitOwed, null, "the owed marker is cleared");
   } finally {
     scenario.cleanup();
   }

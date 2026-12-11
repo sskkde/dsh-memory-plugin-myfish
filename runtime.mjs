@@ -78,6 +78,7 @@ export class OpenVikingRuntime {
       initializationRetryable: false,
       hasPendingWrites: false,
       pendingCreatedAt: 0,
+      turnsSinceCommit: 0,
       // W1 commit-owed marker: set when turn/end skips because a deferred write
       // is still queued; re-evaluated only after an authorized replay owned by
       // this same Session/scope has landed.
@@ -289,6 +290,8 @@ export class OpenVikingRuntime {
     }
     if (!isCaptureEnabled(state.config)) return;
     this.enqueueWrite(state, async () => {
+      const turnThreshold = Number(state.config.commitTurnThreshold) || 0;
+      if (turnThreshold > 0) state.turnsSinceCommit += 1;
       if (state.hasPendingWrites) {
         // The pending queue still owns part of this turn (a deferred assistant
         // final or a failed write). Record the owed commit with the exact
@@ -298,16 +301,19 @@ export class OpenVikingRuntime {
         this.deferCommit(state);
         return;
       }
-      await this.commitTurn(state, state.config.commitTokenThreshold);
+      const force = turnThreshold > 0 && state.turnsSinceCommit >= turnThreshold;
+      await this.commitTurn(state, force ? 0 : state.config.commitTokenThreshold);
     });
   }
 
   /** Record the commit one turn still owes after its pending writes replay. */
   deferCommit(state) {
+    const turnThreshold = Number(state.config.commitTurnThreshold) || 0;
     state.commitOwed = {
       dshSessionId: state.dshSessionId,
       memoryScope: state.memoryScope ?? null,
       threshold: Number(state.config.commitTokenThreshold) || 0,
+      force: turnThreshold > 0 && state.turnsSinceCommit >= turnThreshold,
       at: Date.now(),
     };
     this.log("commit_owed", {
@@ -352,6 +358,7 @@ export class OpenVikingRuntime {
     if (isRetryableFailure(response)) {
       await this.enqueueFinalCommit(state, { keep_recent_count: 0, memory_policy: state.memoryPolicy });
     }
+    if (response.ok === true) state.turnsSinceCommit = 0;
     return response.ok === true;
   }
 
@@ -416,7 +423,7 @@ export class OpenVikingRuntime {
       }
       if (state.hasPendingWrites) return;
     }
-    await this.commitTurn(state, owed.threshold);
+    await this.commitTurn(state, owed.force === true ? 0 : owed.threshold);
   }
 
   /**
