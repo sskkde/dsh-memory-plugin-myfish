@@ -84,8 +84,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/volcengine/OpenViking.git",
-    "directory": "examples/dsh-memory-plugin"
+    "url": "git+https://github.com/sskkde/dsh-memory-plugin-myfish.git"
+  },
+  "homepage": "https://github.com/sskkde/dsh-memory-plugin-myfish#readme",
+  "bugs": {
+    "url": "https://github.com/sskkde/dsh-memory-plugin-myfish/issues"
   },
   "keywords": [
     "deepseek-harness",

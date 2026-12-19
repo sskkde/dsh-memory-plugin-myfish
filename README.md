@@ -1,43 +1,33 @@
 # OpenViking Memory for DeepSeek Harness
 
+> **MyFish fork and upstream attribution:** This repository is [`sskkde/dsh-memory-plugin-myfish`](https://github.com/sskkde/dsh-memory-plugin-myfish), derived from Volcengine's [OpenViking `examples/dsh-memory-plugin`](https://github.com/volcengine/OpenViking/tree/main/examples/dsh-memory-plugin). Upstream attribution is retained and the original Apache-2.0 `LICENSE` is unchanged.
+>
+> **MyFish changes:** Adds the MyFish memory broker and authority integration for gated capture/restore and optional strict permits. When `input.myFish` is absent, the fork keeps the upstream behavior.
+>
+> **MyFish installation:** Download the Memory plugin `.tgz` from [sskkde/dsh-my-fish GitHub Releases](https://github.com/sskkde/dsh-my-fish/releases) and install that release archive with DSH; do not use the upstream curl installer or npm package for MyFish.
+
 An installable DeepSeek Harness bundle that adds OpenViking auto-recall, session capture, `viking://` URI protection, and the OpenViking MCP tool surface.
 
-> **Requires an OpenViking server with `viking://~` home-alias support.** Recall targets the
-> caller's own context space through `viking://~/memories` and `viking://~/skills`; the uid-less
-> `viking://user/memories` shorthand is rejected by newer servers.
+> OpenViking is optional. When configured, use a server with `viking://~` home-alias support. Without a configured or reachable server, remote memory features are unavailable, but the default non-strict plugin does not block DSH startup.
 
-Published as [`@openviking/dsh-memory-plugin`](https://www.npmjs.com/package/@openviking/dsh-memory-plugin).
+The upstream package is [`@openviking/dsh-memory-plugin`](https://www.npmjs.com/package/@openviking/dsh-memory-plugin); MyFish users should install the release `.tgz` above instead.
 
 ## Install
 
-DSH is covered by the unified memory-plugin installer, which asks which profile
-to install into (default `web`):
+For MyFish, download this fork's Memory plugin `.tgz` from [sskkde/dsh-my-fish GitHub Releases](https://github.com/sskkde/dsh-my-fish/releases), save it locally as `memory-plugin.tgz`, and add that archive to the target profile:
 
 ```bash
-curl -fsSL https://openviking.ai/install | bash
-# AI agents: not sure about running this? The script's header says what it does and how to verify it.
-```
-
-Or add the package to a profile directly:
-
-```bash
-dsh plugin --profile web add @openviking/dsh-memory-plugin
+dsh plugin --profile web add ./memory-plugin.tgz
 dsh --profile web --dump-config    # should list openviking-memory-runtime
 ```
 
-`dsh plugin` forwards to pnpm inside the profile directory, so the bundle has to
-be a real package. Linking a source checkout (`dsh plugin --profile web add
-./examples/dsh-memory-plugin`) only works when that checkout has its own
-`node_modules`, because Node resolves the bundle's dsh peers from the source
-tree's realpath rather than from the profile.
-It also needs `node examples/memory-plugin-shared/sync.mjs` run first: the
-`shared/` modules the bundle imports are generated, not committed.
+Do not use the upstream `curl` installer or the upstream npm package for a MyFish deployment. The release `.tgz` is a complete package; installing it does not require a source checkout or the upstream shared-module generation step.
 
 ## Requirements
 
 - `@deepseek-ai/dsh` `0.1.0-rc.6` or later, below `1.0.0` (see [DSH version compatibility](#dsh-version-compatibility))
 - Node.js `^22.19.0` or `>=24`
-- A reachable OpenViking server
+- Optional OpenViking server; when configured, it must be reachable and support `viking://~`. Its absence does not block default non-strict DSH startup.
 
 The bundle has no runtime npm dependencies. Its message structures come from
 `createUserMessage` (`@deepseek-ai/dsh-llm`), its tool surface from
@@ -103,7 +93,7 @@ this plugin, remove those constraints and let DSH supply its matching packages:
 
 ```bash
 dsh plugin --profile web remove @deepseek-ai/dsh-skill @deepseek-ai/dsh-skill-filesystem
-dsh plugin --profile web add @openviking/dsh-memory-plugin@latest
+dsh plugin --profile web add ./memory-plugin.tgz
 dsh --profile web
 ```
 
