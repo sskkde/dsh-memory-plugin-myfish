@@ -41,6 +41,49 @@ function innerRecording() {
   return { inner, calls, bodies };
 }
 
+test("default non-strict runtime quietly degrades without an OV endpoint or enabled server", async () => {
+  const { OpenVikingClient } = await import("../client.mjs");
+  const { OpenVikingRuntime } = await import("../runtime.mjs");
+  const { resolveConfig } = await import("../config.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "myfish-no-ov-"));
+  const previousFetch = globalThis.fetch;
+  const requests = [];
+  const logs = [];
+  let failureMode = "unreachable";
+  globalThis.fetch = async (url) => {
+    requests.push(String(url));
+    if (failureMode === "unreachable") throw new Error("connection unavailable");
+    return new Response(JSON.stringify({ status: "error" }), { status: 503 });
+  };
+  const env = {
+    OPENVIKING_CREDENTIAL_SOURCE: "env",
+    OPENVIKING_CONFIG_FILE: join(dir, "missing-ov.conf"),
+    OPENVIKING_CLI_CONFIG_FILE: join(dir, "missing-ovcli.conf"),
+  };
+  const logger = Object.fromEntries(["debug", "info", "warn", "error"].map(level => [level, (...args) => logs.push([level, ...args])]));
+  try {
+    for (const [label, input, mode] of [["unconfigured", {}, "unreachable"], ["disabled", { endpoint: "http://ov.invalid" }, "disabled"]]) {
+      failureMode = mode;
+      const config = resolveConfig(input, env, dir);
+      const client = new OpenVikingClient(config);
+      const runtime = new OpenVikingRuntime(client, config, logger);
+      const agent = { session: { id: `no-ov-${label}`, header: { cwd: dir } } };
+
+      await assert.doesNotReject(runtime.initialize(agent));
+      assert.equal(runtime.stateFor(agent.session).ready, false);
+      assert.equal(await runtime.profileMessage(agent), null);
+      assert.equal(await runtime.recallMessage(agent, [{ role: "user", content: "hello" }]), null);
+      assert.equal(client.connected, false);
+    }
+    assert.ok(requests.length > 0);
+    assert.ok(requests.every(url => url.endsWith("/health")));
+    assert.deepEqual(logs, []);
+  } finally {
+    globalThis.fetch = previousFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("activation is upstream-equivalent without input.myFish", () => {
   const resolved = resolveMyFishActivation({}, undefined);
   assert.equal(resolved.active, false);
