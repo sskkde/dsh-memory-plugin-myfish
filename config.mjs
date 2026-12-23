@@ -98,14 +98,59 @@ function buildEffectiveConfig({ config, input, env, cwd, cliFile, ovFile }) {
     // entirely rather than emitting an empty placeholder.
     if (knob.name === "apiKey") continue;
     const origin = provenance[knob.name] ?? { source: "default", overridden: [], conflict: false };
+    const value = Object.hasOwn(config, knob.name) ? config[knob.name] : settings[knob.name];
     effectiveConfig[knob.name] = {
-      value: Object.hasOwn(config, knob.name) ? config[knob.name] : settings[knob.name],
+      value: sanitizeDiagnosticValue(knob.name, value),
       source: origin.source,
       overridden: [...origin.overridden],
       conflict: origin.conflict === true,
     };
   }
   return effectiveConfig;
+}
+
+/** Key shapes whose values can carry credentials inside a URL. */
+const URL_LIKE_KEY = /baseurl|url|endpoint/i;
+/** Key shapes that point at a filesystem location. */
+const PATH_LIKE_KEY = /dir|path/i;
+/** Query parameters that hold credentials rather than routing information. */
+const CREDENTIAL_QUERY_KEY = /key|token|secret|password|passwd/i;
+/** Absolute POSIX path or drive-qualified Windows path. */
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/])/;
+
+/**
+ * Sanitize one diagnostic value before it is published by the control console.
+ *
+ * URL-shaped knobs lose their userinfo and any credential-looking query
+ * parameter; path-shaped knobs report an absolute location as a placeholder so
+ * the console never leaks the operator's filesystem layout. Arrays of URLs are
+ * sanitized item by item; everything else is returned unchanged.
+ */
+export function sanitizeDiagnosticValue(key, value) {
+  const name = typeof key === "string" ? key : "";
+  if (Array.isArray(value)) {
+    if (!URL_LIKE_KEY.test(name)) return value;
+    return value.map(item => (typeof item === "string" ? sanitizeDiagnosticUrl(item) : item));
+  }
+  if (typeof value !== "string") return value;
+  if (URL_LIKE_KEY.test(name)) return sanitizeDiagnosticUrl(value);
+  if (PATH_LIKE_KEY.test(name) && ABSOLUTE_PATH.test(value)) return "<redacted-path>";
+  return value;
+}
+
+function sanitizeDiagnosticUrl(raw) {
+  try {
+    const url = new URL(raw);
+    url.username = "";
+    url.password = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (CREDENTIAL_QUERY_KEY.test(key)) url.searchParams.delete(key);
+    }
+    return url.toString();
+  } catch {
+    // Unparseable strings still must not smuggle `//user:pass@` through.
+    return raw.replace(/\/\/[^/@]*@/u, "//");
+  }
 }
 
 /** Flat summary of every knob a higher-priority layer changed. */
