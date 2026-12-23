@@ -348,11 +348,22 @@ export function coerceKnobValue(knob, raw, fallback) {
  * Returns the settings plus the names a layer actually supplied, which is what
  * the `*Configured` flags report — several call sites send a field to the
  * server only when the user asked for it, and a default must not look asked-for.
+ *
+ * `provenance` is the diagnostic projection of the same pass: every knob gets
+ * its winning source label (`env`, `ovcli.conf`, `cordis.patch.yml`,
+ * `ov.conf`) or `default`, plus the lower-priority sources it actually
+ * overrode. A same-value repeat is not a conflict; an unparseable value never
+ * counts as supplied, exactly like `configured`. The values themselves are not
+ * part of the provenance record so a caller can publish it without having to
+ * scrub credentials first.
  */
 export function resolveKnobs({ harness = "", layers = [], env = {} } = {}) {
   const settings = {};
   const configured = new Set();
   const sources = {};
+  const provenance = {};
+  /** knob name -> ordered [{ source, value }] hits, lowest priority first. */
+  const hitsByKnob = new Map();
   // A value that would not parse is not a configuration: without this sentinel
   // `recallLimit: "abc"` would report as configured and send a default to the
   // server dressed up as the user's choice.
@@ -363,6 +374,16 @@ export function resolveKnobs({ harness = "", layers = [], env = {} } = {}) {
     if (value === UNPARSEABLE) return current;
     configured.add(knob.name);
     sources[knob.name] = source;
+    const hits = hitsByKnob.get(knob.name) ?? [];
+    const last = hits[hits.length - 1];
+    if (last && last.source === source) {
+      // One layer can carry an alias and the canonical spelling; the canonical
+      // one has already won inside this layer, so keep a single hit.
+      last.value = value;
+    } else {
+      hits.push({ source, value });
+    }
+    hitsByKnob.set(knob.name, hits);
     return value;
   };
 
@@ -387,7 +408,26 @@ export function resolveKnobs({ harness = "", layers = [], env = {} } = {}) {
       }
     }
     settings[knob.name] = value;
+    const hits = hitsByKnob.get(knob.name) ?? [];
+    const overridden = [];
+    for (let index = 0; index < hits.length - 1; index += 1) {
+      if (!sameKnobValue(hits[index].value, hits[index + 1].value)) {
+        overridden.push(hits[index].source);
+      }
+    }
+    provenance[knob.name] = {
+      source: hits.length > 0 ? hits[hits.length - 1].source : "default",
+      overridden,
+      conflict: overridden.length > 0,
+    };
   }
 
-  return { settings, configured, sources };
+  return { settings, configured, sources, provenance };
+}
+
+/** Value equality for the types a knob can hold (scalars and string lists). */
+function sameKnobValue(left, right) {
+  if (Object.is(left, right)) return true;
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  return left.every((value, index) => Object.is(value, right[index]));
 }
