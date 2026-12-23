@@ -899,7 +899,9 @@ export class OpenVikingRuntime {
       if (this.strictEnabled()) {
         const source = await this.resolveStrictSource(dshSessionId);
         if (source === null) {
-          return { status: "pending_retry", reason: "strict_v2_source_unavailable" };
+          // Strict v2 has no canonical pre-existing source to write against, so
+          // the declaration stays local instead of pretending a retry can help.
+          return { status: "local_only", reason: "strict_v2_source_unavailable" };
         }
       }
       if (typeof this.client.healthResult === "function") {
@@ -1063,7 +1065,15 @@ export function normalizeOwnerProfileFields(input) {
     const raw = source[key];
     if (typeof raw !== "string") continue;
     const cleaned = raw
-      .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/gu, "")
+      // C0/C1 controls first; tab, newline and carriage return are kept for
+      // the whitespace pass so they become plain separators instead of
+      // disappearing (which would glue words together).
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu, "")
+      // Zero-width, bidi and other invisible format controls never belong in
+      // a one-line declaration; strip them before line breaks are collapsed.
+      .replace(/[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, "")
+      .replace(/[\t\n\r\u2028\u2029]+/gu, " ")
+      .replace(/\s+/gu, " ")
       .trim()
       .slice(0, limit);
     if (cleaned) fields[key] = cleaned;
