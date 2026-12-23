@@ -37,6 +37,13 @@ export class OpenVikingRuntime {
     this.drainRunning = false;
     this.drainPromise = Promise.resolve();
     this.drainHealth = null;
+    // Diagnostic/control surface (read-only snapshot + controlled triggers).
+    this.lastDrainAt = null;
+    this.lastDrainSummary = null;
+    this.lastCommitAt = null;
+    this.lastHealth = null;
+    this.healthProbe = null;
+    this.manualDrainPromise = null;
   }
 
   stateFor(session) {
@@ -358,7 +365,10 @@ export class OpenVikingRuntime {
     if (isRetryableFailure(response)) {
       await this.enqueueFinalCommit(state, { keep_recent_count: 0, memory_policy: state.memoryPolicy });
     }
-    if (response.ok === true) state.turnsSinceCommit = 0;
+    if (response.ok === true) {
+      state.turnsSinceCommit = 0;
+      this.lastCommitAt = Date.now();
+    }
     return response.ok === true;
   }
 
@@ -480,6 +490,7 @@ export class OpenVikingRuntime {
           ok: response.ok,
           trace_id: response.result?.trace_id || response.traceId,
         });
+        if (response.ok === true) this.lastCommitAt = Date.now();
         if (isRetryableFailure(response)) {
           await this.enqueueFinalCommit(state, commitPayload);
         }
@@ -666,7 +677,7 @@ export class OpenVikingRuntime {
    * their own without restarting the long-lived dsh process.
    */
   async drainTick() {
-    if (this.drainRunning) return;
+    if (this.drainRunning) return null;
     this.drainRunning = true;
     try {
       // Strict v2 withdrawals are relayed on this bounded tick even when the
@@ -681,8 +692,11 @@ export class OpenVikingRuntime {
         }
       }
       const pending = await listPending();
+      let replay = null;
       if (pending.length > 0) {
-        const health = await this.client.healthResult();
+        const health = typeof this.client.healthResult === "function"
+          ? await this.client.healthResult()
+          : { ok: true, status: 0 };
         if (!health.ok) {
           // Only the flip into the outage is logged, not every 60s probe.
           if (this.drainHealth !== false) {
@@ -694,7 +708,7 @@ export class OpenVikingRuntime {
             this.log("drain_health_restored", {});
           }
           this.drainHealth = true;
-          await this.replayPendingQueue({ consumeRetries: false });
+          replay = await this.replayPendingQueue({ consumeRetries: false });
         }
       }
       for (const state of this.states.values()) {
@@ -705,6 +719,20 @@ export class OpenVikingRuntime {
       // therefore no sweep from replayPendingQueue) will ever run. Sweep here on
       // every drain tick so the owed commit is not stranded until the next turn.
       await this.sweepOwedCommits();
+      const remaining = await listPending();
+      this.lastDrainAt = Date.now();
+      this.lastDrainSummary = {
+        ok: this.drainHealth !== false,
+        health: this.drainHealth === null ? "unknown" : (this.drainHealth ? "ok" : "down"),
+        replayed: Number(replay?.replayed ?? 0),
+        failed: Number(replay?.failed ?? 0),
+        skipped: Number(replay?.skipped ?? 0),
+        held: Number(replay?.held ?? 0),
+        pendingQueueCount: remaining.length,
+        heldCount: this.heldKeys.size,
+        drainedAt: new Date(this.lastDrainAt).toISOString(),
+      };
+      return this.lastDrainSummary;
     } finally {
       this.drainRunning = false;
     }
@@ -731,6 +759,223 @@ export class OpenVikingRuntime {
     if (!this.drainTimer) return;
     clearInterval(this.drainTimer);
     this.drainTimer = null;
+  }
+
+  /** Which deployment mode the control console should report. */
+  controlMode() {
+    const mode = this.hooks?.control?.mode;
+    if (mode === "upstream" || mode === "myfish_standard" || mode === "myfish_strict_v2") return mode;
+    // A composed broker with a live strict authority is strict-v2 even when the
+    // host did not pass an explicit mode hint.
+    if (this.broker?.permits?.strictSnapshot?.()) return "myfish_strict_v2";
+    return this.broker === null ? "upstream" : "myfish_standard";
+  }
+
+  strictEnabled() {
+    const flag = this.hooks?.control?.strictEnabled;
+    if (typeof flag === "boolean") return flag;
+    return this.controlMode() === "myfish_strict_v2";
+  }
+
+  /**
+   * Strictly redacted diagnostics for the unified MyFish console.
+   *
+   * Every field here is a scalar, a count or a value copied from
+   * `config.effectiveConfig` (which never contains `apiKey`). The raw config
+   * object is deliberately never returned or spread: it holds the credential
+   * chain's resolved key. The endpoint is stripped of userinfo and of any
+   * credential-looking query parameter before it leaves this method.
+   */
+  async getControlSnapshot() {
+    const pending = await listPending();
+    const sessions = [...this.states.values()];
+    return {
+      connected: this.client?.connected === true,
+      drainHealth: this.drainHealth === null ? "unknown" : (this.drainHealth ? "ok" : "down"),
+      mode: this.controlMode(),
+      strictEnabled: this.strictEnabled(),
+      endpoint: sanitizeEndpoint(this.config?.baseUrl || this.config?.endpoint || ""),
+      activeSessions: {
+        total: sessions.length,
+        ready: sessions.filter(state => state.ready === true).length,
+        pendingWrites: sessions.filter(state => state.hasPendingWrites === true).length,
+        disabled: sessions.filter(state => state.disabled === true).length,
+      },
+      pendingQueueCount: pending.length,
+      heldCount: this.heldKeys.size,
+      lastCommitAt: this.lastCommitAt === null ? null : new Date(this.lastCommitAt).toISOString(),
+      effectiveConfig: clonePlain(this.config?.effectiveConfig ?? {}),
+      overrideConflicts: clonePlain(this.config?.overrideConflicts ?? []),
+    };
+  }
+
+  /**
+   * Trigger one immediate `/health` probe. Concurrent callers share the same
+   * in-flight probe (single-flight), and the promise is cleared once it settles
+   * so a later call probes again rather than returning stale health forever.
+   */
+  async checkHealthNow() {
+    if (this.healthProbe !== null) return this.healthProbe;
+    this.healthProbe = (async () => {
+      let response;
+      try {
+        response = await this.client.healthResult();
+      } catch {
+        response = { ok: false, status: 0 };
+      }
+      const summary = {
+        ok: response?.ok === true,
+        status: Number(response?.status) || 0,
+        checkedAt: new Date().toISOString(),
+      };
+      this.lastHealth = summary;
+      return summary;
+    })().finally(() => {
+      this.healthProbe = null;
+    });
+    return this.healthProbe;
+  }
+
+  /**
+   * Trigger one immediate pending-queue drain. It follows the same drainer tick
+   * as the background interval (health first, then authorized replay), and is
+   * single-flight: two concurrent panel clicks share one run.
+   */
+  async triggerDrainNow() {
+    if (this.manualDrainPromise !== null) return this.manualDrainPromise;
+    this.manualDrainPromise = (async () => {
+      if (this.drainRunning) {
+        await this.drainPromise.catch(() => {});
+      } else {
+        this.drainPromise = this.drainTick().catch(error => {
+          this.log("drain_error", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        await this.drainPromise;
+      }
+      if (this.lastDrainSummary !== null) return { ...this.lastDrainSummary };
+      const pending = await listPending();
+      return {
+        ok: this.drainHealth !== false,
+        health: this.drainHealth === null ? "unknown" : (this.drainHealth ? "ok" : "down"),
+        replayed: 0,
+        failed: 0,
+        skipped: 0,
+        held: 0,
+        pendingQueueCount: pending.length,
+        heldCount: this.heldKeys.size,
+        drainedAt: new Date().toISOString(),
+      };
+    })().finally(() => {
+      this.manualDrainPromise = null;
+    });
+    return this.manualDrainPromise;
+  }
+
+  /**
+   * Format structured BaseProfileFields into the canonical "主人档案声明" and
+   * write it through the same controlled Session channel capture/commit use.
+   *
+   * Degradation is part of the contract: an explicitly disabled OV, an
+   * unreachable provider, a strict-v2 cold start without a canonical
+   * `maintenanceScopeInputsV2` source, a broker/revocation denial and a
+   * validation failure all come back as a status object — this method never
+   * throws into the caller that is trying to save the profile locally.
+   *
+   * `options.dshSessionId` is optional and only used as the server-side permit
+   * lookup key; the declaration itself lives in a dedicated profile Session so
+   * a profile edit never commits unrelated live turns.
+   */
+  async syncOwnerProfile(input, options = {}) {
+    try {
+      const fields = normalizeOwnerProfileFields(input);
+      if (fields === null) return { status: "failed", reason: "invalid_profile_fields" };
+      if (this.config?.enabled === false) return { status: "local_only", reason: "ov_disabled" };
+      const dshSessionId = typeof options?.dshSessionId === "string"
+        ? options.dshSessionId
+        : (typeof input?.dshSessionId === "string" ? input.dshSessionId : "");
+      if (this.strictEnabled()) {
+        const source = await this.resolveStrictSource(dshSessionId);
+        if (source === null) {
+          return { status: "pending_retry", reason: "strict_v2_source_unavailable" };
+        }
+      }
+      if (typeof this.client.healthResult === "function") {
+        const health = await this.checkHealthNow();
+        if (!health.ok) {
+          return {
+            status: isRetryableFailure(health) ? "pending_retry" : "failed",
+            reason: health.status === 0 ? "ov_unreachable" : "ov_health_rejected",
+          };
+        }
+      }
+      const statement = formatOwnerProfileStatement(fields);
+      const ovSessionId = deriveDshSessionId(OWNER_PROFILE_SESSION_ID);
+      const ensure = await this.client.ensureSessionResult(
+        ovSessionId,
+        this.config?.peerId ?? "",
+        OWNER_PROFILE_MEMORY_POLICY,
+      );
+      if (!ensure?.ok && !(ensure?.status === 409 && ensure?.error?.code === "ALREADY_EXISTS")) {
+        return this.profileSyncFailure(ensure);
+      }
+      const payload = {
+        role: "user",
+        parts: [{ type: "text", text: statement }],
+        created_at: new Date().toISOString(),
+      };
+      if (this.config?.peerId) payload.peer_id = this.config.peerId;
+      const write = await this.client.addMessage(ovSessionId, payload, this.config?.peerId ?? "");
+      if (!write?.ok) return this.profileSyncFailure(write);
+      const commit = await this.client.commitSession(ovSessionId, this.config?.peerId ?? "", {
+        memoryPolicy: OWNER_PROFILE_MEMORY_POLICY,
+        ...(dshSessionId ? { dshSessionId } : {}),
+      });
+      if (!commit?.ok) return this.profileSyncFailure(commit);
+      this.lastCommitAt = Date.now();
+      return { status: "synced" };
+    } catch {
+      // Never surface provider detail (or a stack) through the profile API.
+      return { status: "failed", reason: "unexpected_error" };
+    }
+  }
+
+  /** strict-v2 requires a pre-existing canonical source for the bound Session. */
+  async resolveStrictSource(dshSessionId) {
+    const strictInputs = this.hooks?.control?.strictInputs;
+    if (typeof strictInputs === "function") {
+      try {
+        return await strictInputs(dshSessionId);
+      } catch {
+        return null;
+      }
+    }
+    const permits = this.broker?.permits;
+    if (permits && typeof permits._inputsFor === "function") {
+      try {
+        return await permits._inputsFor(dshSessionId, "maintenanceScopeInputsV2");
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /** Translate one controlled-channel refusal into the profile sync contract. */
+  profileSyncFailure(response) {
+    const code = typeof response?.error?.code === "string" ? response.error.code : "";
+    if (code === "MYFISH_PERMIT_UNAVAILABLE") {
+      return { status: "pending_retry", reason: "strict_v2_permit_unavailable" };
+    }
+    if (code === "MYFISH_VIEW_DENIED" || code === "MYFISH_RESTORE_DENIED"
+      || code === "MYFISH_CAPTURE_NOT_CANONICAL") {
+      return { status: "failed", reason: "permission_denied" };
+    }
+    return isRetryableFailure(response)
+      ? { status: "pending_retry", reason: "ov_write_retry" }
+      : { status: "failed", reason: "ov_write_rejected" };
   }
 
   async flush(session) {
@@ -765,4 +1010,104 @@ function isStartupProfile(message) {
 /** Exact scope equality: `allow_self` and the ordered peer list both decide the audience. */
 function sameScope(left, right) {
   return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+}
+
+/**
+ * The stable OV Session that owns explicit owner-profile declarations. A
+ * dedicated Session keeps a profile edit from committing unrelated live turns;
+ * strict deployments can still name the real DSH Session in `commitSession`'s
+ * permit-lookup option.
+ */
+const OWNER_PROFILE_SESSION_ID = "myfish-owner-profile";
+
+/** Owner-private memory policy: the declaration belongs to self memory, not peer memory. */
+const OWNER_PROFILE_MEMORY_POLICY = Object.freeze({
+  self: Object.freeze({ enabled: true }),
+  peer: Object.freeze({ enabled: false }),
+});
+
+/** BaseProfileFields whitelist and the maximum length each field may carry. */
+const PROFILE_FIELD_LIMITS = Object.freeze({
+  aiName: 32,
+  ownerAddress: 32,
+  aiPersona: 240,
+  ownerBackground: 320,
+  ownerPreferences: 320,
+  notes: 400,
+});
+
+const PROFILE_FIELD_LABELS = Object.freeze([
+  ["aiName", "AI 名字"],
+  ["ownerAddress", "对主人的称呼"],
+  ["aiPersona", "AI 角色定位与说话风格"],
+  ["ownerBackground", "主人基本背景"],
+  ["ownerPreferences", "主人沟通与习惯偏好"],
+  ["notes", "补充备注"],
+]);
+
+/**
+ * Validate and normalize one BaseProfileFields payload.
+ *
+ * Only the whitelisted fields survive; control characters are stripped and
+ * every value is trimmed to its documented cap. The caller may pass either the
+ * bare fields object or `{ fields }` from the profile record. Returns null when
+ * nothing usable remains so the caller can report `failed`.
+ */
+export function normalizeOwnerProfileFields(input) {
+  const source = input && typeof input === "object" && !Array.isArray(input)
+    ? (input.fields && typeof input.fields === "object" && !Array.isArray(input.fields) ? input.fields : input)
+    : null;
+  if (source === null) return null;
+  const fields = {};
+  for (const [key, limit] of Object.entries(PROFILE_FIELD_LIMITS)) {
+    const raw = source[key];
+    if (typeof raw !== "string") continue;
+    const cleaned = raw
+      .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/gu, "")
+      .trim()
+      .slice(0, limit);
+    if (cleaned) fields[key] = cleaned;
+  }
+  return Object.keys(fields).length > 0 ? fields : null;
+}
+
+/** Render the canonical declaration that is written into OV. */
+export function formatOwnerProfileStatement(fields) {
+  const lines = ["【主人档案声明】", "以下内容由主人通过 MyFish 控制台确认，请作为长期档案记忆："];
+  for (const [key, label] of PROFILE_FIELD_LABELS) {
+    const value = typeof fields?.[key] === "string" ? fields[key].trim() : "";
+    if (value) lines.push(`- ${label}：${value}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Remove credentials from an endpoint before it reaches the console. Both
+ * userinfo (`https://user:pass@host`) and query-string credential parameters
+ * are dropped; the rest of the URL is kept so the diagnostic stays useful.
+ */
+function sanitizeEndpoint(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return "";
+  try {
+    const url = new URL(raw);
+    url.username = "";
+    url.password = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (/key|token|secret|password|passwd/iu.test(key)) url.searchParams.delete(key);
+    }
+    return url.toString().replace(/\/$/u, "");
+  } catch {
+    return raw.replace(/\/\/[^/@]*@/u, "//");
+  }
+}
+
+/** Small structured clone for JSON-shaped diagnostics (no secrets by construction). */
+function clonePlain(value) {
+  if (value === null || typeof value !== "object") return value;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return {};
+  }
 }

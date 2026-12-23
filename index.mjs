@@ -215,6 +215,21 @@ export function apply(ctx, input = {}) {
         return "";
       }
     },
+    // Unified-console diagnostics: the runtime reports the deployment mode and
+    // can consult the strict-v2 canonical source before attempting a profile
+    // sync. `strictInputs` never throws; a missing authority is "not ready".
+    control: {
+      mode: myFish === null ? "upstream" : (subjectBindingRequested ? "myfish_strict_v2" : "myfish_standard"),
+      strictEnabled: subjectBindingRequested,
+      strictInputs: async (dshSessionId) => {
+        if (authorityPermits === null) return null;
+        try {
+          return await authorityPermits._inputsFor(dshSessionId, "maintenanceScopeInputsV2");
+        } catch {
+          return null;
+        }
+      },
+    },
   });
   const skipMemory = session => (
     config.skipSubagentSessions && session?.header?.origin === "subagent"
