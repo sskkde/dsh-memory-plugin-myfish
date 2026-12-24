@@ -7,7 +7,7 @@ import { mountOpenVikingSkills } from "./skills.mjs";
 import { guardVikingUri, noticeVikingUri } from "./uri-guard.mjs";
 // DSH-my-fish R4 fork delta: the myfish Broker/capture/revocation layer (dormant without `input.myFish`).
 import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view.mjs";
-import { canonicalCapturePayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
+import { canonicalCapturePayload, canonicalSentPayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
 import { resolveMyFishActivation } from "./src/myfish/activation.mjs";
 import { createAuthorityPermits } from "./src/myfish/permit.mjs";
 import { createStrictAuthority, normalizeSubjectBinding } from "./src/myfish/strict-authority.mjs";
@@ -53,29 +53,39 @@ export function apply(ctx, input = {}) {
     }
   };
   /**
+   * The authority's raw `canonicalSent` answer. `captureReplay` needs the answer's aggregate `text` as well as the
+   * closed sent/pending/denied mapping; `sentDecision` stays the string-only view of the same fact. The legacy
+   * `isConfirmedSent`/`sentReceipt` predicate seam answers `{ ok: true }` with no text, preserving single-bubble
+   * capture.
+   */
+  const sentAuthorityAnswer = (event, context = {}) => {
+    const authority = activation.resolveAuthority?.() ?? null;
+    if (authority !== null && typeof authority?.canonicalSent === "function") {
+      try {
+        return { authority, answer: authority.canonicalSent(event, context) };
+      } catch {
+        return { authority, answer: null };
+      }
+    }
+    if (myFish?.authority?.isConfirmedSent?.(event) === true
+      || activation.resolveAuthority?.()?.isConfirmedSent?.(event) === true
+      || sentReceiptMatches(activation.resolveAuthority?.() ?? null, event)) {
+      return { authority, answer: { ok: true } };
+    }
+    return { authority, answer: null };
+  };
+  /**
    * Assistant finals: the authority reports `sent` only once the unique Outbox holds a durable receipt for the intent
    * the final text was handed to. `pending` is the one deferrable state (the send may still be in flight); anything
    * else — drafts, unbound messages, failed/unknown sends — is denied and never queued.
    */
   const sentDecision = (event, context = {}) => {
-    const authority = activation.resolveAuthority?.() ?? null;
-    if (authority !== null && typeof authority?.canonicalSent === "function") {
-      try {
-        const decision = authority.canonicalSent(event, context);
-        // rev5 (D1): the mapping is closed and exported (`sentDecisionFromAuthority`) so the dropped-vs-pending
-        // distinction is testable without the host-only plugin deps. `SENT_DROPPED` — a binding whose Outbox intent
-        // was durably dropped — is denied and never queued again; before the authority distinguished dropped from
-        // pending, a stale dropped notice at the head of the pending queue returned the retryable refusal and
-        // `replayPending` broke behind it forever.
-        return sentDecisionFromAuthority(decision);
-      } catch {
-        return "denied";
-      }
-    }
-    if (myFish?.authority?.isConfirmedSent?.(event) === true
-      || activation.resolveAuthority?.()?.isConfirmedSent?.(event) === true
-      || sentReceiptMatches(activation.resolveAuthority?.() ?? null, event)) return "sent";
-    return "denied";
+    // rev5 (D1): the mapping is closed and exported (`sentDecisionFromAuthority`) so the dropped-vs-pending
+    // distinction is testable without the host-only plugin deps. `SENT_DROPPED` — a binding whose Outbox intent
+    // was durably dropped — is denied and never queued again; before the authority distinguished dropped from
+    // pending, a stale dropped notice at the head of the pending queue returned the retryable refusal and
+    // `replayPending` broke behind it forever.
+    return sentDecisionFromAuthority(sentAuthorityAnswer(event, context).answer);
   };
   const captureAuthority = {
     // Production: only the authority's canonical payload admits a real inbound, so the stored body is the verbatim
@@ -99,13 +109,19 @@ export function apply(ctx, input = {}) {
     if (!activation.isReady()) return "deny";
     const messageId = payload?.myfish_capture?.message_id;
     if (typeof messageId !== "string" || messageId === "") return "deny";
-    const decision = sentDecision(
+    const { answer } = sentAuthorityAnswer(
       { type: "assistant/message", data: { message: { id: messageId, role: "assistant" } } },
       { sessionId: payload?.myfish_capture?.dsh_session_id ?? null, replay: true },
     );
+    const decision = sentDecisionFromAuthority(answer);
     if (decision === "sent") {
       dedup?.seen(`${sessionId}::${messageId}`);
-      return "allow";
+      // docs #32: the authority's aggregate of the actually delivered (`sent`) bubbles; absent on legacy
+      // single-bubble bindings, in which case the deferred payload keeps its own text.
+      return {
+        decision: "allow",
+        text: typeof answer?.text === "string" && answer.text !== "" ? answer.text : undefined,
+      };
     }
     return decision === "pending" ? "pending" : "deny";
   };
@@ -164,9 +180,30 @@ export function apply(ctx, input = {}) {
       const key = `payload::${query.sessionId}::${JSON.stringify(payload)}`;
       return !dedup.seen(key);
     },
-    capturePayload: (query) => activation.isReady()
-      ? canonicalCapturePayload(query.payload, canonicalInboundPayload(query.event))
-      : null,
+    capturePayload: (query) => {
+      if (!activation.isReady()) return null;
+      const event = query.event;
+      const assistantEvent = event?.type === "assistant/message"
+        || event?.data?.message?.role === "assistant"
+        || event?.data?.role === "assistant";
+      if (assistantEvent) {
+        // docs #32: a tool-only assistant final may carry no text of its own. The authority's canonicalSent returns the
+        // aggregate text of the bubbles that were actually delivered (`sent`); without non-empty text there is nothing
+        // to store, so the payload is left untouched (legacy single-bubble capture keeps its own text).
+        const authority = activation.resolveAuthority?.() ?? null;
+        if (authority === null || typeof authority.canonicalSent !== "function") return null;
+        try {
+          const decision = authority.canonicalSent(event, { sessionId: query.dshSessionId ?? null });
+          if (decision?.ok === true && typeof decision.text === "string" && decision.text !== "") {
+            return canonicalSentPayload(query.payload, decision);
+          }
+        } catch {
+          return null;
+        }
+        return null;
+      }
+      return canonicalCapturePayload(query.payload, canonicalInboundPayload(event));
+    },
     captureReplay,
     now: myFish.now,
     permits: authorityPermits,

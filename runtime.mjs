@@ -20,6 +20,19 @@ import { deriveDshSessionId } from "./session-id.mjs";
 import { effectiveMemoryScope, memoryPolicyFor, refreshedEffectiveScope } from "./src/myfish/memory-scope.mjs";
 import { authorizePendingReplay } from "./src/myfish/replay-scope.mjs";
 
+/** Assistant-final events: DSH nests the message under `data.message`; fixture shapes put the role on `data`. */
+function isAssistantMessageEvent(event) {
+  return event?.data?.message?.role === "assistant"
+    || (event?.type === "assistant/message" && event?.data?.role === "assistant");
+}
+
+/** Whether an assistant payload carries any non-empty text part (legacy payloads may still carry a `content` string). */
+function hasNonEmptyAssistantText(payload) {
+  const parts = Array.isArray(payload?.parts) ? payload.parts : [];
+  if (parts.some(part => part?.type === "text" && typeof part.text === "string" && part.text !== "")) return true;
+  return typeof payload?.content === "string" && payload.content !== "";
+}
+
 export class OpenVikingRuntime {
   constructor(client, config, logger = console, resolveSessionPeer = null, broker = null, hooks = {}) {
     this.client = client;
@@ -218,8 +231,16 @@ export class OpenVikingRuntime {
     const state = this.refreshScope(this.stateFor(session));
     if (state.disabled || state.memoryScope?.allow_capture === false) return;
     if (!isCaptureEnabled(state.config)) return;
+    const assistantEvent = isAssistantMessageEvent(event);
     let payload = captureEvent(event, state.config, state.toolNames);
-    if (!payload) return;
+    if (!payload) {
+      // A tool-only assistant final has no text for the upstream extractor. Under the broker the authority may still
+      // bind the actually delivered bubbles' canonical text (multi-bubble tool loop, docs #32), so a minimal skeleton
+      // goes to the capture gate. Every other event keeps the historical early return, and an explicit
+      // captureAssistantTurns=false still wins.
+      if (!this.broker || !assistantEvent || state.config.captureAssistantTurns === false) return;
+      payload = { role: "assistant", parts: [] };
+    }
     const withPeer = (value) => (
       state.memoryPeerId && value && typeof value === "object" && !Array.isArray(value)
         ? { ...value, peer_id: state.memoryPeerId }
@@ -252,7 +273,7 @@ export class OpenVikingRuntime {
       // Canonical payload substitution: an admitted event may be stored as its verbatim inbound text, never as the
       // Router's prompt wrapper. A null answer keeps the captured payload unchanged.
       const canonical = typeof this.broker.capturePayload === "function"
-        ? this.broker.capturePayload({ event, payload, sessionId: state.ovSessionId })
+        ? this.broker.capturePayload({ event, payload, sessionId: state.ovSessionId, dshSessionId: state.dshSessionId })
         : null;
       if (canonical && typeof canonical === "object") payload = canonical;
       if (typeof this.hooks.reduceToDeliveryMetadata === "function") {
@@ -261,6 +282,9 @@ export class OpenVikingRuntime {
       payload = withPeer(payload);
       // Canonical substitution may have dropped the attribution; re-attach it.
       payload = withMemberId(payload, this.hooks?.resolveMemberId?.(session.id, event));
+      // Never write an empty assistant message: a tool-only skeleton without authoritative text (all bubbles
+      // dropped/withdrawn, or a legacy authority with no `text`) has nothing to store.
+      if (payload?.role === "assistant" && !hasNonEmptyAssistantText(payload)) return;
     }
     this.enqueueWrite(state, async () => {
       if (state.hasPendingWrites) {
