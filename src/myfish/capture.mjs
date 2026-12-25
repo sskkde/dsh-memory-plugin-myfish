@@ -93,6 +93,19 @@ export function canonicalCapturePayload(payload, canonical) {
 }
 
 /**
+ * Replaces a captured assistant payload with the authority's canonical sent text (multi-bubble tool loop, docs #32).
+ * A tool-only assistant final carries no text of its own, so the authority's aggregate of the bubbles that were
+ * actually delivered is the only body that may be stored. Returns null when the authority supplied no non-empty text,
+ * letting the caller keep a legacy single-bubble payload (when it has its own text) or refuse an empty write.
+ */
+export function canonicalSentPayload(payload, canonical) {
+  if (!canonical || typeof canonical !== "object" || typeof canonical.text !== "string" || canonical.text === "") return null;
+  const next = { ...(payload && typeof payload === "object" ? payload : {}), role: "assistant", parts: [{ type: "text", text: canonical.text }] };
+  delete next.content;
+  return next;
+}
+
+/**
  * Classifies one session event for the broker gate:
  *   - `inbound`  — a real user input with a live canonical inbound binding (capture now);
  *   - `sent`     — an assistant final whose Outbox intent is durably `sent` (capture now);

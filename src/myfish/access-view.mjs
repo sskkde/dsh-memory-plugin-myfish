@@ -15,6 +15,7 @@
  */
 
 import { permitFamilyFor } from "./permit.mjs";
+import { canonicalSentPayload } from "./capture.mjs";
 
 export const VIEW_TTL_MS = 30_000;
 
@@ -267,11 +268,29 @@ export function createBrokerClient(broker, inner) {
         let parsed;
         try { parsed = JSON.parse(body); } catch { parsed = undefined; }
         if (parsed && typeof parsed === "object" && parsed.myfish_capture) {
-          const decision = broker.captureReplay({ payload: parsed, sessionId: subject });
+          const result = broker.captureReplay({ payload: parsed, sessionId: subject });
+          // Backward compatible: legacy brokers answer "allow" / "pending" / "deny" strings; the multi-bubble
+          // authority (docs #32) answers `{ decision: "allow", text }` with the aggregate of the actually sent bubbles.
+          const decision = typeof result === "string" ? result : result?.decision;
+          const authoritativeText = result !== null && typeof result === "object" ? result?.text : undefined;
           if (decision === "pending") return refuseRetryable("MYFISH_CAPTURE_PENDING");
           if (decision !== "allow") return { ok: false, status: 403, error: { code: "MYFISH_CAPTURE_NOT_CANONICAL", message: "myfish broker denied: MYFISH_CAPTURE_NOT_CANONICAL" } };
           const { myfish_capture: _provenance, ...rest } = parsed;
-          body = JSON.stringify(rest);
+          // The authority's aggregate of the sent bubbles replaces whatever the deferred payload carried: tool-call
+          // skeletons have no text, and drafts of interrupted bubbles must never be written.
+          const canonical = typeof authoritativeText === "string" && authoritativeText !== ""
+            ? canonicalSentPayload(rest, { text: authoritativeText })
+            : null;
+          const outgoing = canonical ?? rest;
+          // A turn whose bubbles were all dropped/withdrawn has no authoritative text, and a tool-only skeleton has no
+          // parts: never write an empty message. Denying is non-retryable, so the dead entry leaves the queue instead
+          // of blocking the entries behind it.
+          const hasNonEmptyText = (Array.isArray(outgoing.parts) && outgoing.parts.some(part => part?.type === "text" && typeof part.text === "string" && part.text !== ""))
+            || (typeof outgoing.content === "string" && outgoing.content !== "");
+          if (!hasNonEmptyText) {
+            return { ok: false, status: 403, error: { code: "MYFISH_CAPTURE_NOT_CANONICAL", message: "myfish broker denied: MYFISH_CAPTURE_NOT_CANONICAL" } };
+          }
+          body = JSON.stringify(outgoing);
           nextInit = { ...(init ?? {}), body };
         }
       }
