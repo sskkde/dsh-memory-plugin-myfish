@@ -10,7 +10,7 @@ import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view
 import { canonicalCapturePayload, canonicalSentPayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
 import { resolveMyFishActivation } from "./src/myfish/activation.mjs";
 import { createAuthorityPermits } from "./src/myfish/permit.mjs";
-import { createStrictAuthority, normalizeSubjectBinding } from "./src/myfish/strict-authority.mjs";
+import { createStrictAuthority, normalizeDynamicSubjectBinding, normalizeSubjectBinding } from "./src/myfish/strict-authority.mjs";
 import { sentDecisionFromAuthority } from "./src/myfish/sent-decision.mjs";
 
 export const name = "openviking-memory";
@@ -142,14 +142,24 @@ export function apply(ctx, input = {}) {
   // deployments keep byte-identical upstream behavior.
   //
   // v2 strict mode is requested ONLY by the explicit deployment input
-  // `myFish.authoritySubjectBinding`. When present it must validate, otherwise
-  // strict permits stay closed (no v1 fallback): the mapping is never inferred
-  // from environment, request body, model output or the owner id itself.
+  // `myFish.authoritySubjectBinding`. A complete `ownerId` + `subject` pair is
+  // the static lock. A subject-only declaration (ownerId omitted/empty) is the
+  // dynamic mode: the owner is resolved per operation from the controlled
+  // `authority().currentOwner()`, never inferred from environment/request/model.
+  // Anything else leaves strict permits closed (no v1 fallback).
   const subjectBindingRequested = myFish?.authorityAdmission === true
     && myFish?.authoritySubjectBinding !== undefined;
-  const subjectBinding = subjectBindingRequested
-    ? normalizeSubjectBinding(myFish.authoritySubjectBinding)
-    : null;
+  let subjectBinding = null;
+  let subjectBindingMode = "none";
+  if (subjectBindingRequested) {
+    subjectBinding = normalizeSubjectBinding(myFish.authoritySubjectBinding);
+    if (subjectBinding !== null) {
+      subjectBindingMode = "static";
+    } else {
+      subjectBinding = normalizeDynamicSubjectBinding(myFish.authoritySubjectBinding);
+      subjectBindingMode = subjectBinding !== null ? "dynamic" : "invalid";
+    }
+  }
   const authorityPermits = myFish?.authorityAdmission === true
     ? createAuthorityPermits({
         authority: () => activation.resolveAuthority?.() ?? null,
@@ -224,6 +234,9 @@ export function apply(ctx, input = {}) {
     if (subjectBinding === null) {
       ctx?.logger?.warn?.("openviking-memory: myFish.authoritySubjectBinding is invalid; strict memory permits are closed");
     } else {
+      if (subjectBindingMode === "dynamic") {
+        ctx?.logger?.info?.("openviking-memory: dynamic authority subject binding enabled; owner resolved from the controlled currentOwner()");
+      }
       strictAuthority = createStrictAuthority({
         authority: () => activation.resolveAuthority?.() ?? null,
         binding: subjectBinding,
@@ -258,6 +271,10 @@ export function apply(ctx, input = {}) {
     control: {
       mode: myFish === null ? "upstream" : (subjectBindingRequested ? "myfish_strict_v2" : "myfish_standard"),
       strictEnabled: subjectBindingRequested,
+      // Diagnostic only: the binding shape, never the owner id or subject
+      // value. `invalid` means strict mode is on but no authority is attached
+      // (every strict permit is refused).
+      subjectBindingMode,
       strictInputs: async (dshSessionId) => {
         if (authorityPermits === null) return null;
         try {
@@ -271,6 +288,14 @@ export function apply(ctx, input = {}) {
   const skipMemory = session => (
     config.skipSubagentSessions && session?.header?.origin === "subagent"
   );
+  // The unified console consumes `getControlSnapshot()`, not the raw hooks.
+  // Keep the base snapshot's redaction contract and append one non-sensitive
+  // enum so operators can distinguish static vs dynamic subject binding.
+  const baseControlSnapshot = runtime.getControlSnapshot.bind(runtime);
+  runtime.getControlSnapshot = async () => ({
+    ...(await baseControlSnapshot()),
+    subjectBindingMode,
+  });
   ctx.provide("openvikingMemory", runtime);
   ctx.effect(
     () => () => runtime.disposeAll(),
