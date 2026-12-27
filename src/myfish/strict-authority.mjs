@@ -3,20 +3,24 @@
  *
  * This module owns the plugin-side half of the v2 contract:
  *
- * - The deployment supplies an explicit, local `authoritySubjectBinding`
- *   (`ownerId` from the SA authority + opaque OV `subject`). The binding is
- *   never read from the environment, a request body, the model or the MyFish
- *   UI, and the QQ owner id is never sent to OpenViking.
+ * - The deployment supplies an explicit, local `authoritySubjectBinding`.
+ *   Static mode pairs an `ownerId` from the SA authority with an opaque OV
+ *   `subject`; dynamic mode supplies only the opaque `subject` and resolves the
+ *   current owner from the controlled `authority().currentOwner()` on every
+ *   sync/admission. Neither form is ever read from the environment, a request
+ *   body, the model or the MyFish UI, and the QQ owner id is never sent to
+ *   OpenViking.
  * - Before any strict admission the plugin must see
  *   `GET /api/v1/myfish/authority/status` answer `protocol_version: 2`,
  *   `healthy: true` and an integer `policy_epoch`. The server epoch is used in
  *   admittances; it is never written back to the SA authority.
- * - Only records owned by the locally explicit binding are relayed. If the
- *   list also contains a structurally valid record for a different owner, the
- *   bound owner's own reductions are still relayed, but this alias issues NO
- *   new v2 permit (cached or fresh): a rebound alias could otherwise carry old
- *   same-group data. Fresh-subject migration is a separate isolated run, not
- *   a guessed flag here.
+ * - Only records owned by the locally explicit (static) or dynamically
+ *   resolved (dynamic) binding owner are relayed. If the list also contains a
+ *   structurally valid record for a different owner, the bound owner's own
+ *   reductions are still relayed, but this alias issues NO new v2 permit
+ *   (cached or fresh): a rebound alias could otherwise carry old same-group
+ *   data. Fresh-subject migration is a separate isolated run, not a guessed
+ *   flag here.
  * - SA withdrawals are replayed first: `maintenanceWithdrawals()` returns the
  *   durable list (or null when unknown). Each record owned by the bound owner
  *   is posted to `POST /api/v1/myfish/authority/withdraw` with
@@ -30,9 +34,11 @@
  *   them: admission and withdrawal both use `mf:v2:` + sha256(raw id). This
  *   is wire isolation, not an authorization claim; a legacy scope recorded
  *   with raw ids may be refused by the server's v2 migration check.
- * - Relay is reduction-only and does not need a live owner: a revoked owner
- *   blocks new admittances but must not stop the pending withdrawals from
- *   being relayed. Nothing here deletes data or clears a scope fence.
+ * - Static relay is reduction-only and does not need a live owner: a revoked
+ *   owner blocks new admittances but must not stop the pending withdrawals
+ *   from being relayed. Dynamic mode needs the live owner to attribute the
+ *   records and fails closed (no relay, no permit) while the owner is unbound.
+ *   Nothing here deletes data or clears a scope fence.
  *
  * Acks are in-memory only. They are discarded on any error, on a changed
  * server fingerprint (optional `authority_instance_id` + epoch/watermark),
@@ -71,6 +77,26 @@ export function normalizeSubjectBinding(raw) {
   // to be an explicit opaque deployer value, never a bare QQ number.
   if (/^\d+$/u.test(subject)) return null;
   return Object.freeze({ ownerId, subject });
+}
+
+/**
+ * Validate a dynamic subject-only binding. The opaque OV subject is still an
+ * explicit deployment value; `ownerId` must be omitted (or empty) because the
+ * live owner is resolved from the controlled SA authority per operation. This
+ * constructor never infers anything from the environment, a request body or
+ * model output.
+ */
+export function normalizeDynamicSubjectBinding(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawOwnerId = raw.ownerId;
+  if (rawOwnerId !== undefined) {
+    // Only an omitted or empty owner may fall back to dynamic resolution. Any
+    // explicit owner value belongs to the static binding shape instead.
+    if (typeof rawOwnerId !== "string" || rawOwnerId.trim() !== "") return null;
+  }
+  const subject = typeof raw.subject === "string" ? raw.subject.trim() : "";
+  if (!isBoundedId(subject, MAX_SUBJECT) || /^\d+$/u.test(subject)) return null;
+  return Object.freeze({ mode: "dynamic", subject });
 }
 
 function normalizeScope(raw) {
@@ -147,7 +173,7 @@ function receiptOf(response) {
 /**
  * @param {object} options
  * @param {() => object|null} options.authority live SA authority resolver
- * @param {{ownerId: string, subject: string}} options.binding validated binding
+ * @param {{ownerId: string, subject: string}|{mode: "dynamic", subject: string}} options.binding validated binding
  * @param {() => string|null} options.verifiedSubject the OV wire identity the plugin will actually send
  * @param {() => object|null} [options.client] late-bound brokered client
  * @param {() => number} [options.now]
@@ -201,6 +227,8 @@ export function createStrictAuthority({
   };
   const subjectMatches = () => binding !== null && binding !== undefined
     && resolveVerified() === binding.subject;
+  const isDynamicBinding = () => binding !== null && binding !== undefined
+    && binding.mode === "dynamic";
   const notify = (reason) => {
     if (typeof invalidateHook !== "function") return;
     try { invalidateHook(reason); } catch { /* invalidation is best effort */ }
@@ -266,13 +294,26 @@ export function createStrictAuthority({
     return { ok: false, code, retryable };
   };
 
-  function ownerState() {
+  /**
+   * Resolve the live SA owner for this operation. Static mode keeps the
+   * explicit binding owner as the only authority. Dynamic mode trusts only the
+   * controlled `currentOwner()` answer and, when `expectedOwnerId` is given,
+   * requires it to still equal the owner captured at the start of the
+   * operation (a rebind mid-flight must not be admitted under the old state).
+   */
+  function ownerState(expectedOwnerId = null) {
     const source = resolveAuthority();
     if (source === null || typeof source.currentOwner !== "function") return { ok: false, code: "OWNER_UNAVAILABLE" };
     let owner;
     try { owner = source.currentOwner(); } catch { return { ok: false, code: "OWNER_UNAVAILABLE" }; }
     if (!owner || owner.ok !== true || !isBoundedId(owner.owner_id, MAX_OWNER)) {
       return { ok: false, code: "OWNER_UNAVAILABLE" };
+    }
+    if (isDynamicBinding()) {
+      if (expectedOwnerId !== null && expectedOwnerId !== undefined && owner.owner_id !== expectedOwnerId) {
+        return { ok: false, code: "OWNER_MISMATCH" };
+      }
+      return { ok: true, ownerId: owner.owner_id };
     }
     if (owner.owner_id !== binding.ownerId) return { ok: false, code: "OWNER_MISMATCH" };
     return { ok: true, ownerId: owner.owner_id };
@@ -313,7 +354,7 @@ export function createStrictAuthority({
     };
   }
 
-  async function readWithdrawals() {
+  async function readWithdrawals(ownerId) {
     const source = resolveAuthority();
     if (source === null || typeof source.maintenanceWithdrawals !== "function") {
       return { ok: false, code: "WITHDRAWALS_UNSUPPORTED" };
@@ -326,10 +367,17 @@ export function createStrictAuthority({
     }
     if (raw === null || raw === undefined) return { ok: false, code: "WITHDRAWALS_UNKNOWN" };
     if (!Array.isArray(raw)) return { ok: false, code: "WITHDRAWALS_MALFORMED" };
+    if (isDynamicBinding()) {
+      // The list must still belong to the owner captured before the read; a
+      // rebind while it was in flight could otherwise relay the old owner's
+      // reductions under the new alias.
+      const stillOwner = ownerState(ownerId);
+      if (!stillOwner.ok) return { ok: false, code: stillOwner.code };
+    }
     const records = new Map();
     let foreignOwner = false;
     for (const entry of raw) {
-      const normalized = normalizeWithdrawal(entry, binding.ownerId);
+      const normalized = normalizeWithdrawal(entry, ownerId);
       if (normalized.kind === "invalid") return { ok: false, code: "WITHDRAWALS_MALFORMED" };
       if (normalized.kind === "other") {
         foreignOwner = true;
@@ -376,11 +424,18 @@ export function createStrictAuthority({
   async function doSync(reason) {
     if (binding === null || binding === undefined) return deny("BINDING_MISSING", { retryable: false });
     if (!subjectMatches()) return deny("SUBJECT_MISMATCH", { retryable: false });
+    // Dynamic mode has no deployer owner id: the controlled SA authority is the
+    // only source of the current owner, re-resolved for every sync. Static
+    // relay semantics stay unchanged (a revoked owner must not stop pending
+    // withdrawals from being relayed under the explicit binding).
+    const dynamicOwner = isDynamicBinding() ? ownerState() : null;
+    if (dynamicOwner !== null && !dynamicOwner.ok) return deny(dynamicOwner.code);
+    const boundOwnerId = dynamicOwner === null ? binding.ownerId : dynamicOwner.ownerId;
     const status = await readStatus();
     if (!status.ok) return deny(status.code);
     const applied = applyStatus(status);
     if (!applied.ok) return deny(applied.code);
-    const withdrawals = await readWithdrawals();
+    const withdrawals = await readWithdrawals(boundOwnerId);
     if (!withdrawals.ok) return deny(withdrawals.code);
     foreignOwnerPresent = withdrawals.foreignOwner === true;
     const currentKeys = new Set();
@@ -421,6 +476,12 @@ export function createStrictAuthority({
       bump("withdrawal_relayed");
     }
     for (const key of [...acked.keys()]) if (!currentKeys.has(key)) acked.delete(key);
+    if (dynamicOwner !== null) {
+      // A rebind while the relay was in flight invalidates this pass: the
+      // withdrawal classification above belonged to the previous owner.
+      const stillOwner = ownerState(boundOwnerId);
+      if (!stillOwner.ok) return deny(stillOwner.code);
+    }
     if (foreignOwnerPresent) {
       // Relay of the bound owner's proven reductions already happened above.
       // A valid other-owner fact means this alias may be shared/rebound; never
@@ -446,8 +507,13 @@ export function createStrictAuthority({
   async function ensureReady(reason) {
     if (binding === null || binding === undefined) return deny("BINDING_MISSING", { retryable: false });
     if (!subjectMatches()) return deny("SUBJECT_MISMATCH", { retryable: false });
+    // Dynamic mode re-resolves the owner on every readiness check; static mode
+    // keeps using the explicit binding owner below.
+    const dynamicOwner = isDynamicBinding() ? ownerState() : null;
+    if (dynamicOwner !== null && !dynamicOwner.ok) return deny(dynamicOwner.code);
+    const boundOwnerId = dynamicOwner === null ? binding.ownerId : dynamicOwner.ownerId;
     if (!ready) return sync(reason);
-    const withdrawals = await readWithdrawals();
+    const withdrawals = await readWithdrawals(boundOwnerId);
     if (!withdrawals.ok) return deny(withdrawals.code);
     if (withdrawals.foreignOwner === true) {
       // Let sync() relay any unacked bound-owner reductions, then block new
@@ -468,17 +534,31 @@ export function createStrictAuthority({
     if (!token || token.ok !== true) return false;
     if (!subjectMatches() || !ready) return false;
     if (token.generation !== generation || token.fingerprint !== fingerprint) return false;
-    return ownerState().ok;
+    // A dynamic token must carry the owner captured by prepare(); a token
+    // without it cannot prove which live owner it was issued for.
+    if (isDynamicBinding() && !isBoundedId(token.ownerId, MAX_OWNER)) return false;
+    // Verify the owner captured for this token is still the live owner. For a
+    // static binding this is exactly `binding.ownerId`; for a dynamic binding
+    // it catches a rebind between prepare and recheck.
+    return ownerState(token.ownerId).ok;
   }
 
   /**
    * Prepare one strict admission. Withdrawals are replayed first; the live
-   * owner must still equal the explicit binding. A revoked owner can never
-   * admit here (relay has already had its chance in sync()).
+   * owner must still equal the explicit binding (or the dynamically resolved
+   * owner captured at the start of this admission). A revoked/unbound owner
+   * can never admit here (relay has already had its chance in sync()).
    */
   async function prepare() {
     if (binding === null || binding === undefined) return deny("BINDING_MISSING", { retryable: false });
     if (!subjectMatches()) return deny("SUBJECT_MISMATCH", { retryable: false });
+    // Dynamic mode has no static owner id: resolve the controlled owner before
+    // touching the wire so OWNER_UNBOUND fails closed with no admission call.
+    const initialOwner = isDynamicBinding() ? ownerState() : null;
+    if (initialOwner !== null && !initialOwner.ok) {
+      log("strict.admit_denied", { code: initialOwner.code });
+      return { ok: false, code: initialOwner.code, retryable: true };
+    }
     // Confirm the v2 protocol/health/epoch on the wire BEFORE this admission
     // or cached permit is trusted, not only at process start.
     const status = await readStatus();
@@ -487,14 +567,14 @@ export function createStrictAuthority({
     if (!applied.ok) return deny(applied.code);
     const state = await ensureReady("admit");
     if (!state.ok) return state;
-    const owner = ownerState();
+    const owner = ownerState(initialOwner === null ? null : initialOwner.ownerId);
     if (!owner.ok) {
       log("strict.admit_denied", { code: owner.code });
       return { ok: false, code: owner.code, retryable: true };
     }
     return {
       ok: true,
-      ownerId: binding.ownerId,
+      ownerId: owner.ownerId,
       subject: binding.subject,
       epoch,
       generation,
@@ -527,6 +607,9 @@ export function createStrictAuthority({
     check,
     sync,
     snapshot: () => ({
+      bindingMode: binding === null || binding === undefined
+        ? "none"
+        : (isDynamicBinding() ? "dynamic" : "static"),
       ready,
       generation,
       epoch,
