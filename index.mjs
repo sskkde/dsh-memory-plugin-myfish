@@ -291,10 +291,21 @@ export function apply(ctx, input = {}) {
   // The unified console consumes `getControlSnapshot()`, not the raw hooks.
   // Keep the base snapshot's redaction contract and append one non-sensitive
   // enum so operators can distinguish static vs dynamic subject binding.
+  // `authoritySubjectBinding` carries the explicit binding shape (the opaque
+  // OV alias and, in static mode only, the configured ownerId) for the
+  // host-side five-layer audit; neither value is a credential, and the console
+  // memory DTO allowlists its own fields so this never reaches a browser.
+  const authoritySubjectBinding = subjectBinding === null
+    ? null
+    : subjectBindingMode === "dynamic"
+      ? { mode: "dynamic", subject: subjectBinding.subject }
+      : { mode: "static", subject: subjectBinding.subject, ownerId: subjectBinding.ownerId };
   const baseControlSnapshot = runtime.getControlSnapshot.bind(runtime);
   runtime.getControlSnapshot = async () => ({
     ...(await baseControlSnapshot()),
     subjectBindingMode,
+    authorityAdmission: myFish?.authorityAdmission === true,
+    authoritySubjectBinding,
   });
   ctx.provide("openvikingMemory", runtime);
   ctx.effect(

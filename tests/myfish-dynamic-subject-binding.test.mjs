@@ -240,3 +240,71 @@ test('dynamic v2 wire bodies never carry the raw QQ owner id or raw source ids',
   assert.equal(admit.body.subject, OPAQUE_SUBJECT)
   assert.match(admit.body.sources[0].source_id, /^mf:v2:[0-9a-f]{64}$/u)
 })
+
+test('plugin control snapshot carries the non-secret binding shape for the host five-layer audit', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  let plugin
+  try {
+    plugin = await import('../index.mjs')
+  } catch (error) {
+    t.skip(`index.mjs host deps unavailable: ${error?.message ?? error}`)
+    return
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'myfish-subject-snapshot-'))
+  const provided = new Map()
+  const effects = []
+  const ctx = {
+    logger: { info() {}, warn() {}, debug() {}, error() {} },
+    get: name => provided.get(name),
+    provide: (name, value) => provided.set(name, value),
+    effect: callback => effects.push(callback),
+    on() {},
+    plugin() {},
+  }
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const result = String(url).endsWith('/api/v1/myfish/authority/status')
+      ? { protocol_version: 2, healthy: true, policy_epoch: 7, restore_watermark: 100, authority_instance_id: 'snapshot-inst-1', revision: 1 }
+      : {}
+    return new Response(JSON.stringify({ status: 'ok', result }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    })
+  }
+  try {
+    plugin.apply(ctx, {
+      endpoint: 'http://ov.invalid',
+      apiKey: 'test-key',
+      account: 'default',
+      user: OPAQUE_SUBJECT,
+      authMode: 'trusted',
+      myFish: {
+        stateDir: join(dir, 'state'),
+        now: () => 1_000,
+        authorityAdmission: true,
+        authoritySubjectBinding: { subject: OPAQUE_SUBJECT },
+      },
+    })
+    const runtime = provided.get('openvikingMemory')
+    assert.ok(runtime, 'apply must provide the runtime')
+    try {
+      const snapshot = await runtime.getControlSnapshot()
+      assert.equal(snapshot.subjectBindingMode, 'dynamic')
+      assert.equal(snapshot.authorityAdmission, true)
+      assert.deepEqual(snapshot.authoritySubjectBinding, { mode: 'dynamic', subject: OPAQUE_SUBJECT })
+      assert.equal(JSON.stringify(snapshot.authoritySubjectBinding).includes(OWNER_ID), false)
+    } finally {
+      runtime.stopDrainer()
+      for (const callback of effects.reverse()) {
+        try {
+          const dispose = callback()
+          if (typeof dispose === 'function') dispose()
+        } catch { /* test cleanup */ }
+      }
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
