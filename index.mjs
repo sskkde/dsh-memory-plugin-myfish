@@ -170,10 +170,26 @@ export function apply(ctx, input = {}) {
         log: (stage, data) => ctx?.logger?.debug?.(`myfish permit: ${stage} ${JSON.stringify(data ?? {})}`),
       })
     : null;
+  // docs #60: the controlled owner-private forget path needs the single-leaf
+  // `fs.delete` op. The activation gate's baked-in default list predates that
+  // op, so mirror its live readiness/host-policy decision here: fs.delete is
+  // admitted only while the authority-backed gate is ready and admits the
+  // read/search/commit surfaces the controlled memory tools depend on. Every
+  // other op — and any op the host policy excluded — keeps the exact gate.
+  const baseBrokerAllowedOps = activation.allowedOpsGate;
+  let brokerAllowedOps = baseBrokerAllowedOps;
+  if (baseBrokerAllowedOps !== null && baseBrokerAllowedOps !== undefined) {
+    const gated = new Set(baseBrokerAllowedOps);
+    gated.has = op => (op === "fs.delete"
+      ? baseBrokerAllowedOps.has("fs.delete")
+        || (baseBrokerAllowedOps.has("read") && baseBrokerAllowedOps.has("search") && baseBrokerAllowedOps.has("commit"))
+      : baseBrokerAllowedOps.has(op));
+    brokerAllowedOps = gated;
+  }
   const broker = myFish ? createMyFishBroker({
     // The live gate re-resolves the authority per `has`, so a late-arriving `myFishMemoryAuthority` expands the
     // broker's allowed ops without re-applying. Its contents mirror the host policy (or the broker defaults).
-    policy: { ...(myFish.policy ?? {}), allowedOps: activation.allowedOpsGate },
+    policy: { ...(myFish.policy ?? {}), allowedOps: brokerAllowedOps },
     denyList: activation.ledger ?? myFish.denyList ?? null,
     authorizeCapture: (query) => {
       if (!activation.isReady()) return false;
