@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isCaptureEnabled } from "./shared/capture-utils.mjs";
 import { captureEventId, withMemberId } from "./src/myfish/capture.mjs";
 import { buildProfileBlock } from "./shared/profile-inject.mjs";
@@ -17,7 +18,8 @@ import {
   promptText,
 } from "./capture.mjs";
 import { deriveDshSessionId } from "./session-id.mjs";
-import { effectiveMemoryScope, memoryPolicyFor, refreshedEffectiveScope } from "./src/myfish/memory-scope.mjs";
+import { effectiveMemoryScope, memoryPolicyFor, normalizeMemoryScope, refreshedEffectiveScope } from "./src/myfish/memory-scope.mjs";
+import { isMemoryUriInRoots, isSafeMemoryId, memoryRootsForScope } from "./src/myfish/access-view.mjs";
 import { authorizePendingReplay } from "./src/myfish/replay-scope.mjs";
 
 /** Assistant-final events: DSH nests the message under `data.message`; fixture shapes put the role on `data`. */
@@ -1004,6 +1006,237 @@ export class OpenVikingRuntime {
       : { status: "failed", reason: "ov_write_rejected" };
   }
 
+  /**
+   * docs #60: the audited memory subject (the OV user space). The configured
+   * OV user is the exact subject the server verified; when it is absent the
+   * server-reported status user is the only fallback. Callers never supply it.
+   */
+  async memorySubject() {
+    const configured = typeof this.config?.user === "string" ? this.config.user.trim() : "";
+    if (isSafeMemoryId(configured)) return configured;
+    if (this.memorySubjectCache !== undefined) return this.memorySubjectCache;
+    let subject = null;
+    try {
+      const status = await this.client.fetchJSON("/api/v1/system/status", {}, {});
+      const user = typeof status?.result?.user === "string" ? status.result.user.trim() : "";
+      if (status?.ok === true && isSafeMemoryId(user)) subject = user;
+    } catch {
+      subject = null;
+    }
+    this.memorySubjectCache = subject;
+    return subject;
+  }
+
+  /** The normalized memory scope bound to one DSH session; unknown/no-authority fails closed. */
+  memoryScopeForSession(dshSessionId) {
+    if (typeof dshSessionId !== "string" || dshSessionId === "") return Object.freeze({ kind: "none" });
+    let raw = null;
+    try {
+      raw = this.hooks?.resolveMemoryScope?.(dshSessionId) ?? null;
+    } catch {
+      raw = null;
+    }
+    return normalizeMemoryScope(raw) ?? Object.freeze({ kind: "none" });
+  }
+
+  /** Scope + the exact memories/ roots that scope is allowed to touch. */
+  async memoryAudienceFor(dshSessionId) {
+    const scope = this.memoryScopeForSession(dshSessionId);
+    if (scope.kind !== "scoped") return { scope, roots: [] };
+    const subject = await this.memorySubject();
+    return { scope, roots: memoryRootsForScope(subject, scope) };
+  }
+
+  /**
+   * docs #60 memory_search: bounded, audience-filtered memory search. Group
+   * scopes search only that group's peer root; self results from a
+   * misbehaving server are dropped locally before they can reach the caller.
+   */
+  async searchMemories(input = {}) {
+    try {
+      if (this.config?.enabled === false) return { ok: false, code: "OV_DISABLED" };
+      const query = typeof input?.query === "string" ? input.query.trim() : "";
+      if (query === "") return { ok: false, code: "INVALID_QUERY" };
+      if (query.length > MEMORY_SEARCH_MAX_QUERY_CHARS) return { ok: false, code: "QUERY_TOO_LONG" };
+      const dshSessionId = typeof input?.dshSessionId === "string" ? input.dshSessionId : "";
+      const { scope, roots } = await this.memoryAudienceFor(dshSessionId);
+      if (scope.kind !== "scoped" || roots.length === 0) return { ok: false, code: "SCOPE_UNAVAILABLE" };
+      if (scope.allow_read === false) return { ok: false, code: "READ_NOT_ALLOWED" };
+      const limit = memoryLimit(input?.limit, MEMORY_SEARCH_DEFAULT_LIMIT, MEMORY_SEARCH_MAX_LIMIT);
+      const items = [];
+      const seen = new Set();
+      let succeeded = 0;
+      let failure = null;
+      for (const targetUri of roots) {
+        let response;
+        try {
+          response = typeof this.client?.searchMemories === "function"
+            ? await this.client.searchMemories({ query, targetUri, limit, dshSessionId, memoryRoots: roots })
+            : await this.client.fetchJSON(
+                "/api/v1/search/find",
+                { method: "POST", body: JSON.stringify({ query, target_uri: targetUri, limit, score_threshold: 0 }) },
+                { dshSessionId, memoryRoots: roots },
+              );
+        } catch {
+          response = { ok: false, status: 0 };
+        }
+        if (response?.ok !== true) {
+          failure = response ?? null;
+          continue;
+        }
+        succeeded += 1;
+        const bucket = Array.isArray(response.result?.memories)
+          ? response.result.memories
+          : (Array.isArray(response.result?.items) ? response.result.items : []);
+        for (const entry of bucket) {
+          const uri = typeof entry?.uri === "string" ? entry.uri : "";
+          if (uri === "" || seen.has(uri)) continue;
+          if (!isMemoryUriInRoots(uri, roots, { allowRoot: false })) continue;
+          seen.add(uri);
+          const item = { uri };
+          const abstract = typeof entry?.abstract === "string"
+            ? entry.abstract.trim()
+            : (typeof entry?.overview === "string" ? entry.overview.trim() : "");
+          if (abstract !== "") item.abstract = abstract.slice(0, MEMORY_SEARCH_ABSTRACT_MAX_CHARS);
+          const score = Number(entry?.score);
+          if (Number.isFinite(score)) item.score = score;
+          items.push(item);
+        }
+      }
+      if (succeeded === 0) return { ok: false, code: memoryFailureCode(failure, "SEARCH_FAILED") };
+      items.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
+      return { ok: true, items: items.slice(0, limit) };
+    } catch {
+      return { ok: false, code: "UNEXPECTED_ERROR" };
+    }
+  }
+
+  /**
+   * docs #60 memory_read: one bounded memory file inside the audience roots.
+   * The URI is checked against the scope's memories/ subtree before the wire.
+   */
+  async readMemory(input = {}) {
+    try {
+      if (this.config?.enabled === false) return { ok: false, code: "OV_DISABLED" };
+      const dshSessionId = typeof input?.dshSessionId === "string" ? input.dshSessionId : "";
+      const uri = typeof input?.uri === "string" ? input.uri.trim() : "";
+      if (uri === "") return { ok: false, code: "INVALID_URI" };
+      const { scope, roots } = await this.memoryAudienceFor(dshSessionId);
+      if (scope.kind !== "scoped" || roots.length === 0) return { ok: false, code: "SCOPE_UNAVAILABLE" };
+      if (scope.allow_read === false) return { ok: false, code: "READ_NOT_ALLOWED" };
+      if (!isMemoryUriInRoots(uri, roots, { allowRoot: false })) return { ok: false, code: "INVALID_URI" };
+      const maxChars = memoryMaxChars(input?.maxChars);
+      let response;
+      try {
+        response = typeof this.client?.readMemory === "function"
+          ? await this.client.readMemory({ uri, dshSessionId, memoryRoots: roots })
+          : await this.client.fetchJSON(
+              `/api/v1/content/read?uri=${encodeURIComponent(uri)}`,
+              {},
+              { dshSessionId, memoryRoots: roots },
+            );
+      } catch {
+        response = { ok: false, status: 0 };
+      }
+      if (response?.ok !== true) return { ok: false, code: memoryFailureCode(response, "READ_FAILED") };
+      const content = typeof response.result === "string"
+        ? response.result
+        : (typeof response.result?.content === "string" ? response.result.content : null);
+      if (content === null) return { ok: false, code: "READ_FAILED" };
+      const truncated = content.length > maxChars;
+      return { ok: true, uri, content: truncated ? content.slice(0, maxChars) : content, truncated };
+    } catch {
+      return { ok: false, code: "UNEXPECTED_ERROR" };
+    }
+  }
+
+  /**
+   * docs #60 memory_remember: owner-private only. The fact is written through
+   * a dedicated controlled Session (same path as syncOwnerProfile / the
+   * native MCP remember tool) and committed with the existing commit permit.
+   * Degradation never throws: disabled/strict-cold-start are local_only, an
+   * unreachable or refusing provider is failed with a code.
+   */
+  async rememberFact(input = {}) {
+    try {
+      const dshSessionId = typeof input?.dshSessionId === "string" ? input.dshSessionId : "";
+      const scope = this.memoryScopeForSession(dshSessionId);
+      if (scope.kind !== "scoped") return { ok: false, status: "failed", code: "SCOPE_UNAVAILABLE" };
+      if (!isOwnerPrivateScope(scope)) return { ok: false, status: "failed", code: "OWNER_PRIVATE_REQUIRED" };
+      if (this.config?.enabled === false) return { ok: false, status: "local_only", code: "OV_DISABLED" };
+      const content = typeof input?.content === "string" ? input.content.trim() : "";
+      if (content === "") return { ok: false, status: "failed", code: "INVALID_CONTENT" };
+      if (content.length > REMEMBER_FACT_MAX_CHARS) return { ok: false, status: "failed", code: "CONTENT_TOO_LONG" };
+      if (this.strictEnabled()) {
+        const source = await this.resolveStrictSource(dshSessionId);
+        if (source === null) return { ok: false, status: "local_only", code: "STRICT_SOURCE_UNAVAILABLE" };
+      }
+      if (typeof this.client?.healthResult === "function") {
+        const health = await this.checkHealthNow();
+        if (!health.ok) return { ok: false, status: "failed", code: "OV_UNAVAILABLE" };
+      }
+      const statement = buildRememberStatement(content, input?.categoryHint);
+      const sessionId = `${REMEMBER_SESSION_PREFIX}${randomUUID()}`;
+      const peerId = typeof this.config?.peerId === "string" ? this.config.peerId : "";
+      const ensure = await this.client.ensureSessionResult(sessionId, peerId, OWNER_PROFILE_MEMORY_POLICY);
+      if (!isEnsureAccepted(ensure)) return rememberFailure(ensure);
+      const payload = {
+        role: "user",
+        parts: [{ type: "text", text: statement }],
+        created_at: new Date().toISOString(),
+      };
+      if (peerId !== "") payload.peer_id = peerId;
+      const write = await this.client.addMessage(sessionId, payload, peerId);
+      if (!write?.ok) return rememberFailure(write);
+      const commit = await this.client.commitSession(sessionId, peerId, {
+        memoryPolicy: OWNER_PROFILE_MEMORY_POLICY,
+        ...(dshSessionId !== "" ? { dshSessionId } : {}),
+      });
+      if (!commit?.ok) return rememberFailure(commit);
+      this.lastCommitAt = Date.now();
+      return { ok: true, status: "queued" };
+    } catch {
+      return { ok: false, status: "failed", code: "UNEXPECTED_ERROR" };
+    }
+  }
+
+  /**
+   * docs #60 memory_forget: owner-private only, one non-recursive leaf inside
+   * `viking://user/<subject>/memories/`. Directory/root/traversal/out-of-scope
+   * URIs are refused before any wire call; the broker repeats the guard and
+   * the request carries the write permit.
+   */
+  async forgetMemory(input = {}) {
+    try {
+      const dshSessionId = typeof input?.dshSessionId === "string" ? input.dshSessionId : "";
+      const uri = typeof input?.uri === "string" ? input.uri.trim() : "";
+      const scope = this.memoryScopeForSession(dshSessionId);
+      if (scope.kind !== "scoped") return { ok: false, code: "SCOPE_UNAVAILABLE" };
+      if (!isOwnerPrivateScope(scope)) return { ok: false, code: "OWNER_PRIVATE_REQUIRED" };
+      if (this.config?.enabled === false) return { ok: false, code: "OV_DISABLED" };
+      const subject = await this.memorySubject();
+      const roots = memoryRootsForScope(subject, scope);
+      if (roots.length === 0) return { ok: false, code: "SCOPE_UNAVAILABLE" };
+      if (!isMemoryUriInRoots(uri, roots, { leafFile: true })) return { ok: false, code: "INVALID_URI" };
+      let response;
+      try {
+        response = typeof this.client?.deleteMemoryFile === "function"
+          ? await this.client.deleteMemoryFile({ uri, dshSessionId, memoryRoots: roots })
+          : await this.client.fetchJSON(
+              `/api/v1/fs?uri=${encodeURIComponent(uri)}&recursive=false`,
+              { method: "DELETE" },
+              { dshSessionId, memoryRoots: roots },
+            );
+      } catch {
+        response = { ok: false, status: 0 };
+      }
+      if (response?.ok !== true) return { ok: false, code: memoryFailureCode(response, "DELETE_FAILED") };
+      return { ok: true, uri };
+    } catch {
+      return { ok: false, code: "UNEXPECTED_ERROR" };
+    }
+  }
+
   async flush(session) {
     const state = this.states.get(session.id);
     if (state) await state.writes;
@@ -1012,6 +1245,74 @@ export class OpenVikingRuntime {
   log(stage, data) {
     this.logger?.debug?.(`[openviking:dsh] ${stage} ${JSON.stringify(data)}`);
   }
+}
+
+/**
+ * docs #60: controlled memory tool bounds. Every number is applied before the
+ * wire so a Brain tool call can never ask for unbounded recall or writes.
+ */
+const MEMORY_SEARCH_DEFAULT_LIMIT = 8;
+const MEMORY_SEARCH_MAX_LIMIT = 20;
+const MEMORY_SEARCH_MAX_QUERY_CHARS = 500;
+const MEMORY_SEARCH_ABSTRACT_MAX_CHARS = 300;
+const MEMORY_READ_DEFAULT_MAX_CHARS = 4000;
+const MEMORY_READ_MAX_CHARS = 8000;
+const REMEMBER_FACT_MAX_CHARS = 2000;
+const REMEMBER_CATEGORY_HINT_MAX_CHARS = 64;
+const REMEMBER_SESSION_PREFIX = "myfish-brain-remember-";
+
+function memoryLimit(value, fallback, max) {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) return fallback;
+  return Math.min(parsed, max);
+}
+
+function memoryMaxChars(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return MEMORY_READ_DEFAULT_MAX_CHARS;
+  return Math.min(Math.floor(parsed), MEMORY_READ_MAX_CHARS);
+}
+
+function isOwnerPrivateScope(scope) {
+  return scope?.kind === "scoped"
+    && scope.allow_self === true
+    && Array.isArray(scope.peer_ids)
+    && scope.peer_ids.length === 0;
+}
+
+function isEnsureAccepted(response) {
+  return response?.ok === true
+    || (response?.status === 409 && response?.error?.code === "ALREADY_EXISTS");
+}
+
+/** Translate one brokered/HTTP refusal into a stable, non-leaking code. */
+function memoryFailureCode(response, fallback) {
+  const code = typeof response?.error?.code === "string" ? response.error.code : "";
+  if (code === "MYFISH_PERMIT_UNAVAILABLE") return "PERMIT_UNAVAILABLE";
+  if (code === "MYFISH_VIEW_DENIED" || code === "MYFISH_RESTORE_DENIED"
+    || code === "MYFISH_CAPTURE_NOT_CANONICAL") {
+    return "PERMISSION_DENIED";
+  }
+  const status = Number(response?.status) || 0;
+  if (status === 0 || response?.retryable === true) return "OV_UNAVAILABLE";
+  if (status === 401 || status === 403) return "PERMISSION_DENIED";
+  if (status === 404) return "NOT_FOUND";
+  return fallback;
+}
+
+/** remembers one fact for the owner; the hint is optional and single-line. */
+function rememberFailure(response) {
+  if (response?.error?.code === "MYFISH_CAPTURE_PENDING") {
+    return { ok: false, status: "local_only", code: "CAPTURE_PENDING" };
+  }
+  return { ok: false, status: "failed", code: memoryFailureCode(response, "WRITE_FAILED") };
+}
+
+function buildRememberStatement(content, categoryHint) {
+  const hint = typeof categoryHint === "string"
+    ? categoryHint.replace(/[\u0000-\u001F\u007F]+/gu, " ").trim().slice(0, REMEMBER_CATEGORY_HINT_MAX_CHARS)
+    : "";
+  return hint === "" ? content : `【记忆事实】类别：${hint}\n${content}`;
 }
 
 function hasStartupProfile(agent) {

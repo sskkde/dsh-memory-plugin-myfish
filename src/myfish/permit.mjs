@@ -31,6 +31,10 @@ const DEFAULT_TTL_MS = 60_000;
 const GATED_PURPOSES = Object.freeze({
   read: Object.freeze(["read"]),
   commit: Object.freeze(["extract", "merge"]),
+  // docs #60: explicit memory tools (remember/forget) ride the server's native
+  // `write` purpose. The family stays separate from read/commit; it never
+  // widens either of those admissions.
+  write: Object.freeze(["write"]),
 });
 
 export function createAuthorityPermits({
@@ -403,6 +407,9 @@ export function permitFamilyFor(op, method, path) {
   if (typeof path !== "string") return null;
   if (path.startsWith("/api/v1/myfish/authority/")) return null;
   if (op === "read" || op === "list" || op === "search" || op === "skills") return "read";
+  // docs #60: a single-leaf memory file deletion is a write-surface call; the
+  // server gates DELETE /api/v1/fs on the `write` purpose, never on `read`.
+  if (op === "fs.delete") return path === "/api/v1/fs" || path.startsWith("/api/v1/fs?") ? "write" : null;
   if (op === "commit" && method === "POST") return "commit";
   return null;
 }

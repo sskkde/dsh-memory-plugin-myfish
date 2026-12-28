@@ -19,6 +19,119 @@ import { canonicalSentPayload } from "./capture.mjs";
 
 export const VIEW_TTL_MS = 30_000;
 
+const MEMORY_SEGMENT_RE = /^[A-Za-z0-9_.@-]{1,128}$/u;
+// `?`, `#`, `%`, `*`, backslash and control characters never belong in a
+// controlled memory URI: percent-encoding could smuggle `..` past a raw string
+// check, `*` is a glob, and the rest are transport delimiters.
+const MEMORY_URI_UNSAFE_RE = /[\u0000-\u001F\u007F\\?#%*]/u;
+const MEMORY_DIR_NAMES = new Set(["profile", "preferences", "entities", "events", "experiences", "trajectories"]);
+const MEMORY_SEARCH_MAX_QUERY_CHARS = 500;
+const MEMORY_SEARCH_DEFAULT_LIMIT = 8;
+const MEMORY_SEARCH_MAX_LIMIT = 20;
+
+/** A single safe memory identifier (subject or peer id); never `.`/`..`. */
+export function isSafeMemoryId(value) {
+  return typeof value === "string" && value !== "." && value !== ".." && MEMORY_SEGMENT_RE.test(value);
+}
+
+/**
+ * The exact `memories/` roots an audience may touch. A group scope only ever
+ * gets its peers' roots — it can never name the self root.
+ */
+export function memoryRootsForScope(subject, scope) {
+  if (!isSafeMemoryId(subject) || !scope || typeof scope !== "object") return [];
+  const roots = [];
+  if (scope.allow_self === true) roots.push(`viking://user/${subject}/memories`);
+  const peers = Array.isArray(scope.peer_ids) ? scope.peer_ids : [];
+  for (const peerId of peers) {
+    if (!isSafeMemoryId(peerId)) continue;
+    const root = `viking://user/${subject}/peers/${peerId}/memories`;
+    if (!roots.includes(root)) roots.push(root);
+  }
+  return roots;
+}
+
+/** Normalize an allow-list of memory roots; invalid entries narrow it, never widen it. */
+export function normalizeMemoryRoots(roots) {
+  if (!Array.isArray(roots)) return [];
+  const out = [];
+  for (const root of roots) {
+    if (typeof root !== "string" || root.length === 0 || root.length > 512) continue;
+    if (root.endsWith("/") || MEMORY_URI_UNSAFE_RE.test(root)) continue;
+    const segments = root.split("/");
+    if (segments.length < 5 || segments[0] !== "viking:" || segments[1] !== "" || segments[2] !== "user") continue;
+    if (!isSafeMemoryId(segments[3])) continue;
+    let normalized = null;
+    if (segments.length === 5 && segments[4] === "memories") {
+      normalized = `viking://user/${segments[3]}/memories`;
+    } else if (segments.length === 7 && segments[4] === "peers" && isSafeMemoryId(segments[5]) && segments[6] === "memories") {
+      normalized = `viking://user/${segments[3]}/peers/${segments[5]}/memories`;
+    }
+    if (normalized !== null && !out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+function memoryUriSegments(uri) {
+  if (typeof uri !== "string" || uri.length === 0 || uri.length > 1024) return null;
+  if (MEMORY_URI_UNSAFE_RE.test(uri) || uri.endsWith("/")) return null;
+  const segments = uri.split("/");
+  if (segments.length < 4 || segments[0] !== "viking:" || segments[1] !== "" || segments[2] !== "user") return null;
+  const parts = segments.slice(3);
+  if (parts.length < 2) return null;
+  if (parts.some(segment => segment === "" || segment === "." || segment === "..")) return null;
+  return parts;
+}
+
+/**
+ * True when `uri` lies inside one of the normalized memory roots. The default
+ * rejects the root itself (a directory); `leafFile` additionally requires the
+ * final segment to be a concrete memory file, never a directory bucket.
+ */
+export function isMemoryUriInRoots(uri, roots, options = {}) {
+  const allowRoot = options.allowRoot === true;
+  const leafFile = options.leafFile === true;
+  if (memoryUriSegments(uri) === null) return false;
+  const normalizedRoots = normalizeMemoryRoots(Array.isArray(roots) ? roots : [roots]);
+  let matched = null;
+  for (const root of normalizedRoots) {
+    if (uri === root) {
+      if (!allowRoot || leafFile) continue;
+      return true;
+    }
+    if (uri.startsWith(`${root}/`) && (matched === null || root.length > matched.length)) matched = root;
+  }
+  if (matched === null) return false;
+  if (!leafFile) return true;
+  const relative = uri.slice(matched.length + 1);
+  const leaf = relative.split("/").pop();
+  if (typeof leaf !== "string" || leaf === "") return false;
+  if (MEMORY_DIR_NAMES.has(leaf)) return false;
+  return /\.[A-Za-z0-9]{1,16}$/u.test(leaf);
+}
+
+function queryUriFromPath(path, expectedPath) {
+  if (typeof path !== "string") return null;
+  const parts = path.split("?");
+  if (parts.length !== 2 || parts[0] !== expectedPath) return null;
+  const uris = new URLSearchParams(parts[1]).getAll("uri");
+  return uris.length === 1 ? uris[0] : null;
+}
+
+function deleteUriFromPath(path) {
+  if (typeof path !== "string") return null;
+  const parts = path.split("?");
+  if (parts.length !== 2 || parts[0] !== "/api/v1/fs") return null;
+  const params = new URLSearchParams(parts[1]);
+  for (const key of params.keys()) {
+    if (key !== "uri" && key !== "recursive") return null;
+  }
+  const uris = params.getAll("uri");
+  const recursive = params.getAll("recursive");
+  if (uris.length !== 1 || recursive.length !== 1 || recursive[0] !== "false") return null;
+  return uris[0];
+}
+
 /** The operation each wire entry maps to. `unknown` is denied by default. */
 export function operationOfCall(kind, path, method = "GET") {
   if (kind === "health") return "health";
@@ -39,6 +152,11 @@ export function operationOfCall(kind, path, method = "GET") {
     if (path.startsWith("/api/v1/search/")) return "search";
     if (path.startsWith("/api/v1/content/read")) return "read";
     if (path.startsWith("/api/v1/fs/ls")) return "list";
+    // docs #60: single-leaf memory forget rides the fs delete endpoint; the
+    // same path with any other method stays unknown.
+    if (path === "/api/v1/fs" || path.startsWith("/api/v1/fs?")) {
+      return method === "DELETE" ? "fs.delete" : "unknown";
+    }
     if (path.startsWith("/api/v1/skills")) return "skills";
     if (path.startsWith("/api/v1/system/status")) return "status";
     if (path.startsWith("/api/v1/myfish/authority/")) return "authority";
@@ -59,7 +177,7 @@ export function createMyFishBroker(options = {}) {
   // it the OpenViking fork's storage gate denies the protected surface.
   const permits = options.permits ?? null;
   const allowed = policy.allowedOps instanceof Set ? policy.allowedOps : new Set(policy.allowedOps ?? [
-    "health", "session.ensure", "session.metadata", "status", "skills", "read", "list", "search", "capture.write", "commit",
+    "health", "session.ensure", "session.metadata", "status", "skills", "read", "list", "search", "capture.write", "commit", "fs.delete",
   ]);
   const maxCallsPerOp = { ...(policy.maxCallsPerOp ?? {}) };
   const maxBytesPerOp = { ...(policy.maxBytesPerOp ?? {}) };
@@ -87,10 +205,31 @@ export function createMyFishBroker(options = {}) {
 
   return {
     /** Opens an opaque view or refuses. A refused view produces `null` — never a passthrough. */
-    openView({ op, path, subject = "unknown", purpose = "unspecified", audience = "unauthorized", bytes = 0 }) {
+    openView({ op, path, subject = "unknown", purpose = "unspecified", audience = "unauthorized", bytes = 0, memoryRoots = null }) {
       if (!allowed.has(op) || op === "unknown") {
         meterOf(op === "unknown" ? "unknown" : op).denied++;
         return null;
+      }
+      // docs #60: a memory forget must be a single non-recursive leaf inside a
+      // memories/ root the audience is allowed to touch. The broker refuses
+      // before any view exists, so no directory/root/recursive/traversal call
+      // can ever reach the wire.
+      if (op === "fs.delete") {
+        const uri = deleteUriFromPath(path);
+        if (uri === null || !isMemoryUriInRoots(uri, normalizeMemoryRoots(memoryRoots), { leafFile: true })) {
+          meterOf(op).denied++;
+          return null;
+        }
+      }
+      // Controlled memory reads pass their audience roots; the same subtree
+      // rule applies before the view opens. Ordinary profile/recall reads do
+      // not pass roots and keep their existing path.
+      if (op === "read" && memoryRoots !== null && memoryRoots !== undefined) {
+        const uri = queryUriFromPath(path, "/api/v1/content/read");
+        if (uri === null || !isMemoryUriInRoots(uri, normalizeMemoryRoots(memoryRoots), { allowRoot: false })) {
+          meterOf(op).denied++;
+          return null;
+        }
       }
       const deniedBy = deny?.blocked?.({ op, subject, audience });
       if (deniedBy) {
@@ -199,10 +338,11 @@ export function createBrokerClient(broker, inner) {
     return { "X-MyFish-Permit": permitId };
   }
 
-  /** Remove the internal DSH session id before a request reaches the transport. */
+  /** Remove the internal DSH session id and audience roots before a request reaches the transport. */
   function withoutSessionBinding(options) {
-    if (options === null || typeof options !== "object" || !("dshSessionId" in options)) return options;
-    const { dshSessionId: _dshSessionId, ...rest } = options;
+    if (options === null || typeof options !== "object") return options;
+    if (!("dshSessionId" in options) && !("memoryRoots" in options)) return options;
+    const { dshSessionId: _dshSessionId, memoryRoots: _memoryRoots, ...rest } = options;
     return rest;
   }
   // Status 0 is the queue's retryable class: the item stays pending and is re-checked later, unlike a closed denial.
@@ -213,7 +353,7 @@ export function createBrokerClient(broker, inner) {
     if (!broker.useView(view)) return null;
     return view;
   };
-  return {
+  const api = {
     get connected() { return inner.connected; },
     config: inner.config,
     async healthResult() {
@@ -297,7 +437,16 @@ export function createBrokerClient(broker, inner) {
       // Restore gate: a replayed/committed payload citing a denied source never reaches the wire.
       const op = operationOfCall("fetch", path, method);
       if (broker.blocked({ op, subject, body })) return refuse("MYFISH_RESTORE_DENIED");
-      if (!guard("fetch", path, Buffer.byteLength(body, "utf8"), { subject, audience: options?.audience }, method)) {
+      // docs #60: a controlled memory search carries its audience roots in the
+      // options; the broker refuses any target outside them before the view.
+      if (op === "search" && Array.isArray(options?.memoryRoots)) {
+        let targetUri = null;
+        try { targetUri = JSON.parse(body)?.target_uri; } catch { targetUri = null; }
+        if (!isMemoryUriInRoots(targetUri, normalizeMemoryRoots(options.memoryRoots), { allowRoot: true })) {
+          return refuse("MYFISH_VIEW_DENIED");
+        }
+      }
+      if (!guard("fetch", path, Buffer.byteLength(body, "utf8"), { subject, audience: options?.audience, memoryRoots: options?.memoryRoots }, method)) {
         return refuse("MYFISH_VIEW_DENIED");
       }
       // Package B: gated memory surfaces carry the server-issued permit,
@@ -314,5 +463,45 @@ export function createBrokerClient(broker, inner) {
       }
       return inner.fetchJSON(path, nextInit, withoutSessionBinding(options));
     },
+
+    /**
+     * docs #60: controlled memory search. The caller passes the audience roots
+     * it derived from the bound memory scope; everything else is refused here
+     * and again by the broker's view gate (read permit on the wire).
+     */
+    async searchMemories({ query, targetUri, limit, dshSessionId, memoryRoots } = {}) {
+      const roots = normalizeMemoryRoots(memoryRoots);
+      const trimmed = typeof query === "string" ? query.trim() : "";
+      if (trimmed === "" || trimmed.length > MEMORY_SEARCH_MAX_QUERY_CHARS) return refuse("MYFISH_VIEW_DENIED");
+      if (!isMemoryUriInRoots(targetUri, roots, { allowRoot: true })) return refuse("MYFISH_VIEW_DENIED");
+      const boundedLimit = Number.isInteger(limit) && limit > 0
+        ? Math.min(limit, MEMORY_SEARCH_MAX_LIMIT)
+        : MEMORY_SEARCH_DEFAULT_LIMIT;
+      const body = JSON.stringify({ query: trimmed, target_uri: targetUri, limit: boundedLimit, score_threshold: 0 });
+      return api.fetchJSON("/api/v1/search/find", { method: "POST", body }, { dshSessionId, memoryRoots: roots });
+    },
+
+    /** docs #60: one memory file read inside the audience roots (read permit). */
+    async readMemory({ uri, dshSessionId, memoryRoots } = {}) {
+      const roots = normalizeMemoryRoots(memoryRoots);
+      if (!isMemoryUriInRoots(uri, roots, { allowRoot: false })) return refuse("MYFISH_VIEW_DENIED");
+      return api.fetchJSON(
+        `/api/v1/content/read?uri=${encodeURIComponent(uri)}`,
+        {},
+        { dshSessionId, memoryRoots: roots },
+      );
+    },
+
+    /** docs #60: one non-recursive memory leaf deletion (write permit). */
+    async deleteMemoryFile({ uri, dshSessionId, memoryRoots } = {}) {
+      const roots = normalizeMemoryRoots(memoryRoots);
+      if (!isMemoryUriInRoots(uri, roots, { leafFile: true })) return refuse("MYFISH_VIEW_DENIED");
+      return api.fetchJSON(
+        `/api/v1/fs?uri=${encodeURIComponent(uri)}&recursive=false`,
+        { method: "DELETE" },
+        { dshSessionId, memoryRoots: roots },
+      );
+    },
   };
+  return api;
 }
