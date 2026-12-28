@@ -25,7 +25,7 @@ export const MINIMAL_ALLOWED_OPS = ["health", "status"];
  * The default broker allow list. Mirrors `createMyFishBroker`'s built-in defaults in access-view.mjs (that module is
  * not importable from here without a cycle risk and its default is the source of truth); a test asserts parity.
  */
-const DEFAULT_ALLOWED_OPS = ["health", "session.ensure", "session.metadata", "status", "skills", "read", "list", "search", "capture.write", "commit"];
+const DEFAULT_ALLOWED_OPS = ["health", "session.ensure", "session.metadata", "status", "skills", "read", "list", "search", "capture.write", "commit", "fs.delete"];
 
 export function resolveMyFishActivation(input, ctx) {
   const myFish = input?.myFish ?? null;
