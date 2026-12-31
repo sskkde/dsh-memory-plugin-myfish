@@ -105,6 +105,7 @@ export class OpenVikingRuntime {
       // is still queued; re-evaluated only after an authorized replay owned by
       // this same Session/scope has landed.
       commitOwed: null,
+      idleCommitTimer: null,
       disposing: null,
     };
     this.states.set(session.id, state);
@@ -121,7 +122,10 @@ export class OpenVikingRuntime {
     state.memoryPeerId = next?.kind === "scoped" && next.peer_ids.length > 0 ? next.peer_ids[0] : "";
     state.memoryPolicy = memoryPolicyFor(next);
     state.disabled = next?.kind === "none";
-    if (state.disabled || next?.allow_capture === false) state.commitOwed = null;
+    if (state.disabled || next?.allow_capture === false) {
+      state.commitOwed = null;
+      this.clearIdleCommit(state);
+    }
     state.config.peerId = next ? "" : state.upstreamPeerId;
     state.config.legacyPeerId = next ? "" : state.upstreamLegacyPeerId;
     state.ready = false;
@@ -267,6 +271,7 @@ export class OpenVikingRuntime {
             : payload;
           const marked = { ...reduced, myfish_capture: { message_id: messageId, dsh_session_id: state.dshSessionId } };
           this.enqueueWrite(state, () => this.enqueuePendingMessage(state, marked));
+          this.scheduleIdleCommit(state);
           this.scheduleDeferredReplay(state);
         }
         return;
@@ -312,6 +317,7 @@ export class OpenVikingRuntime {
         await this.enqueuePendingMessage(state, payload);
       }
     });
+    this.scheduleIdleCommit(state);
   }
 
   maybeCommit(session, event) {
@@ -332,21 +338,85 @@ export class OpenVikingRuntime {
         // replay re-verifies them before committing. Dropping this here is the
         // W1 bug: dispose is already too late (revoked authority denies it).
         this.deferCommit(state);
+        this.scheduleIdleCommit(state);
         return;
       }
       const force = turnThreshold > 0 && state.turnsSinceCommit >= turnThreshold;
-      await this.commitTurn(state, force ? 0 : state.config.commitTokenThreshold);
+      let commitTriggered = false;
+      const committed = await this.commitTurn(state, force ? 0 : state.config.commitTokenThreshold, {
+        onCommitTriggered: () => {
+          commitTriggered = true;
+        },
+      });
+      if (!commitTriggered && !committed) this.scheduleIdleCommit(state);
+    });
+  }
+
+  /**
+   * Arm/reset the per-Session idle-commit debounce. Only an eligible Session
+   * with a positive `commitIdleMs` gets a timer; the timer is unreferenced so
+   * it never keeps the host process alive on shutdown.
+   */
+  scheduleIdleCommit(state) {
+    const idleMs = Number(state.config?.commitIdleMs) || 0;
+    if (
+      !(idleMs > 0)
+      || state.disabled
+      || state.memoryScope?.allow_capture === false
+      || !isCaptureEnabled(state.config)
+    ) {
+      return;
+    }
+    this.clearIdleCommit(state);
+    const timer = setTimeout(() => {
+      if (state.idleCommitTimer === timer) state.idleCommitTimer = null;
+      this.handleIdleCommitTimeout(state);
+    }, idleMs);
+    timer.unref?.();
+    state.idleCommitTimer = timer;
+  }
+
+  /** Disarm the idle-commit debounce, if one is pending. */
+  clearIdleCommit(state) {
+    if (!state.idleCommitTimer) return;
+    clearTimeout(state.idleCommitTimer);
+    state.idleCommitTimer = null;
+  }
+
+  /**
+   * Run the idle commit serially in the Session's write chain. The live scope
+   * is re-checked first (a revoked/changed authority wins over the timer), a
+   * still-queued write defers the commit to `checkOwedCommit`, and the direct
+   * path requires at least one pending token so it can never commit an empty
+   * session. `commitTurn(state, 1)` — never 0 — is what enforces that floor.
+   */
+  handleIdleCommitTimeout(state) {
+    this.enqueueWrite(state, async () => {
+      await this.refreshScope(state);
+      if (
+        state.disposing
+        || state.disabled
+        || state.memoryScope?.allow_capture === false
+        || !isCaptureEnabled(state.config)
+      ) {
+        return;
+      }
+      if (state.hasPendingWrites) {
+        this.deferCommit(state, true);
+        return;
+      }
+      await this.commitTurn(state, 1);
     });
   }
 
   /** Record the commit one turn still owes after its pending writes replay. */
-  deferCommit(state) {
+  deferCommit(state, force = false) {
     const turnThreshold = Number(state.config.commitTurnThreshold) || 0;
     state.commitOwed = {
       dshSessionId: state.dshSessionId,
       memoryScope: state.memoryScope ?? null,
       threshold: Number(state.config.commitTokenThreshold) || 0,
-      force: turnThreshold > 0 && state.turnsSinceCommit >= turnThreshold,
+      force: force === true || (turnThreshold > 0 && state.turnsSinceCommit >= turnThreshold),
       at: Date.now(),
     };
     this.log("commit_owed", {
@@ -361,7 +431,7 @@ export class OpenVikingRuntime {
    * threshold. Clears the owed marker first so a duplicate trigger (drainer,
    * deferred replay, restart or a second turn/end) can never commit twice.
    */
-  async commitTurn(state, threshold) {
+  async commitTurn(state, threshold, options = {}) {
     state.commitOwed = null;
     if (state.disabled || state.memoryScope?.allow_capture === false || !isCaptureEnabled(state.config)) return false;
     const metadata = await this.client.getSession(
@@ -377,6 +447,8 @@ export class OpenVikingRuntime {
       });
       return false;
     }
+    this.clearIdleCommit(state);
+    options.onCommitTriggered?.();
     const response = await this.client.commitSession(
       state.ovSessionId,
       state.config.peerId,
@@ -491,6 +563,7 @@ export class OpenVikingRuntime {
   dispose(session) {
     const state = this.states.get(session.id);
     if (!state) return;
+    this.clearIdleCommit(state);
     if (state.disabled) {
       this.states.delete(session.id);
       return;
@@ -524,6 +597,7 @@ export class OpenVikingRuntime {
       try {
         await state.writes;
       } finally {
+        this.clearIdleCommit(state);
         if (state.deferredTimer) {
           clearTimeout(state.deferredTimer);
           state.deferredTimer = null;
