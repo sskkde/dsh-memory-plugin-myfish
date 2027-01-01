@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   canonicalCaptureKey,
   captureDedupPath,
+  captureEventId,
   captureEventType,
   createCaptureDedup,
   isCanonicalCapture,
@@ -72,7 +73,7 @@ test("canonical capture key is session::eventType::messageId and fails closed on
 test("one source event contributes exactly one canonical capture (stable key dedup)", () => {
   const dedup = createCaptureDedup();
   const event = inboundEvent();
-  const key = canonicalCaptureKey({ sessionId: "ov-session", eventType: captureEventType(event), messageId: event.data.id });
+  const key = canonicalCaptureKey({ sessionId: "ov-session", eventType: captureEventType(event), messageId: captureEventId(event) });
   assert.equal(dedup.seen(key), false);
   assert.equal(dedup.seen(key), true);
   assert.equal(dedup.seen(canonicalCaptureKey({ sessionId: "ov-session", eventType: "user/message", messageId: "evt-2" })), false);

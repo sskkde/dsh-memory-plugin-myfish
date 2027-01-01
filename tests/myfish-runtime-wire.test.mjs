@@ -485,6 +485,7 @@ test("defer → replay → same event re-arrival writes once; the persisted dedu
   ));
   const quiet = { debug() {}, warn() {}, error() {} };
   try {
+    const { OpenVikingRuntime } = await import("../runtime.mjs");
     const dedup = createCaptureDedup({ persistPath: dedupPath });
     const broker = makeBroker(dedup);
     const { inner, calls } = innerRecording();
