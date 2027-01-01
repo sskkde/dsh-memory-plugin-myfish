@@ -7,7 +7,7 @@ import { mountOpenVikingSkills } from "./skills.mjs";
 import { guardVikingUri, noticeVikingUri } from "./uri-guard.mjs";
 // DSH-my-fish R4 fork delta: the myfish Broker/capture/revocation layer (dormant without `input.myFish`).
 import { createMyFishBroker, createBrokerClient } from "./src/myfish/access-view.mjs";
-import { canonicalCapturePayload, canonicalSentPayload, captureEventId, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
+import { canonicalCaptureKey, canonicalCapturePayload, canonicalSentPayload, captureDedupPath, captureEventId, captureEventType, classifyCapture, createCaptureDedup, reduceToDeliveryMetadata } from "./src/myfish/capture.mjs";
 import { resolveMyFishActivation } from "./src/myfish/activation.mjs";
 import { createAuthorityPermits } from "./src/myfish/permit.mjs";
 import { createStrictAuthority, normalizeDynamicSubjectBinding, normalizeSubjectBinding } from "./src/myfish/strict-authority.mjs";
@@ -99,7 +99,8 @@ export function apply(ctx, input = {}) {
       return typeof canonical?.member_id === "string" ? canonical.member_id : "";
     },
   };
-  const dedup = myFish ? createCaptureDedup() : null;
+  // Bounded FIFO persisted next to the pending queue so a restart cannot re-capture an already stored event.
+  const dedup = myFish ? createCaptureDedup({ persistPath: captureDedupPath() }) : null;
   /**
    * Re-check a deferred assistant capture on pending-queue replay; provenance is stripped before the wire.
    * Gated on live readiness: while the authority is missing the replay denies (nothing can have been deferred by an
@@ -108,14 +109,19 @@ export function apply(ctx, input = {}) {
   const captureReplay = ({ payload, sessionId }) => {
     if (!activation.isReady()) return "deny";
     const messageId = payload?.myfish_capture?.message_id;
-    if (typeof messageId !== "string" || messageId === "") return "deny";
+    const key = canonicalCaptureKey({
+      sessionId,
+      eventType: "assistant/message",
+      messageId: typeof messageId === "string" ? messageId : "",
+    });
+    if (key === null) return "deny";
     const { answer } = sentAuthorityAnswer(
       { type: "assistant/message", data: { message: { id: messageId, role: "assistant" } } },
       { sessionId: payload?.myfish_capture?.dsh_session_id ?? null, replay: true },
     );
     const decision = sentDecisionFromAuthority(answer);
     if (decision === "sent") {
-      dedup?.seen(`${sessionId}::${messageId}`);
+      dedup?.seen(key);
       // docs #32: the authority's aggregate of the actually delivered (`sent`) bubbles; absent on legacy
       // single-bubble bindings, in which case the deferred payload keeps its own text.
       return {
@@ -182,11 +188,17 @@ export function apply(ctx, input = {}) {
         const decision = classifyCapture(event, captureAuthority, { sessionId: query.dshSessionId ?? null });
         if (decision === "pending") return "defer";
         if (decision === "denied") return false;
-        const key = `${query.sessionId}::${captureEventId(event)}`;
+        const key = canonicalCaptureKey({
+          sessionId: query.sessionId,
+          eventType: captureEventType(event),
+          messageId: captureEventId(event),
+        });
+        if (key === null) return false;
         return !dedup.seen(key);
       }
       // Payload-only layer (direct addMessage, after the runtime's event gate): dedup on the serialized body.
       if (!payload || typeof payload !== "object") return false;
+      if (typeof query.sessionId !== "string" || query.sessionId === "" || query.sessionId === "unknown") return false;
       const key = `payload::${query.sessionId}::${JSON.stringify(payload)}`;
       return !dedup.seen(key);
     },
@@ -215,6 +227,7 @@ export function apply(ctx, input = {}) {
       return canonicalCapturePayload(query.payload, canonicalInboundPayload(event));
     },
     captureReplay,
+    log: (stage, data) => ctx?.logger?.warn?.(`openviking-memory: ${stage} ${JSON.stringify(data ?? {})}`),
     now: myFish.now,
     permits: authorityPermits,
   }) : null;

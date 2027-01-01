@@ -174,3 +174,92 @@ test("OpenVikingRuntime wires the gate (skipped locally when host packages are a
     assert.equal(calls.length, 1);
   });
 });
+
+test("OpenVikingRuntime binds the stable OV session id per replay entry, never the actor peer", async t => {
+  let OpenVikingRuntime;
+  try {
+    ({ OpenVikingRuntime } = await import("../runtime.mjs"));
+  } catch {
+    t.skip("host packages (@deepseek-ai/dsh-llm) unavailable in the local environment");
+    return;
+  }
+  await withIsolatedPendingDir(async () => {
+    const allowed = "dsh-runtime-ov-session";
+    const ov = deriveDshSessionId(allowed);
+    const seen = [];
+    const client = {
+      connected: true,
+      config: {},
+      async fetchJSON(path, init, options) {
+        seen.push({ path, options });
+        return { ok: true, status: 200, result: {} };
+      },
+    };
+    const runtime = new OpenVikingRuntime(
+      client,
+      { requestTimeoutMs: 1000 },
+      { debug() {}, warn() {}, error() {} },
+      () => ({ peerId: "peer-1" }),
+      {},
+      { resolveMemoryScope: id => (id === allowed ? GROUP : null) },
+    );
+    const payload = {
+      role: "assistant",
+      parts: [{ type: "text", text: "最终回复" }],
+      myfish_capture: { message_id: "msg-runtime-options", dsh_session_id: allowed },
+    };
+    await enqueue("addMessage", ov, payload, { createdAt: T0 + 1, dshSessionId: allowed, memoryScope: GROUP });
+    const result = await runtime.replayPendingQueue({ consumeRetries: false });
+    assert.equal(result.replayed, 1);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].options.ovSessionId, ov);
+    assert.equal(seen[0].options.dshSessionId, allowed);
+    assert.equal(seen[0].options.actorPeerId, "");
+  });
+});
+
+test("replay dedup identity resolves from entryOptions.ovSessionId or the messages path, never actorPeerId", async () => {
+  const { createMyFishBroker, createBrokerClient } = await import("../src/myfish/access-view.mjs");
+  const seen = [];
+  const broker = createMyFishBroker({
+    policy: {},
+    denyList: null,
+    captureReplay: ({ payload, sessionId }) => {
+      seen.push({ messageId: payload?.myfish_capture?.message_id, sessionId });
+      return "allow";
+    },
+  });
+  const inner = {
+    connected: true,
+    config: {},
+    async fetchJSON(path, init, options) {
+      seen.push({ transport: { path, options } });
+      return { ok: true, status: 200, result: {} };
+    },
+  };
+  const client = createBrokerClient(broker, inner);
+  const body = messageId => JSON.stringify({
+    role: "assistant",
+    parts: [{ type: "text", text: "回复" }],
+    myfish_capture: { message_id: messageId, dsh_session_id: "dsh-1" },
+  });
+  await client.fetchJSON(
+    `/api/v1/sessions/${encodeURIComponent("ov-from-path")}/messages`,
+    { method: "POST", body: body("msg-path") },
+    { actorPeerId: "peer-actor" },
+  );
+  await client.fetchJSON(
+    `/api/v1/sessions/${encodeURIComponent("ov-from-path")}/messages`,
+    { method: "POST", body: body("msg-opt") },
+    { actorPeerId: "peer-actor", dshSessionId: "dsh-1", ovSessionId: "ov-explicit" },
+  );
+  const replayQueries = seen.filter(item => item.messageId !== undefined);
+  assert.deepEqual(replayQueries, [
+    { messageId: "msg-path", sessionId: "ov-from-path" },
+    { messageId: "msg-opt", sessionId: "ov-explicit" },
+  ]);
+  const transport = seen.filter(item => item.transport !== undefined).map(item => item.transport.options);
+  assert.equal(transport.length, 2);
+  assert.equal("ovSessionId" in transport[1], false, "the internal ovSessionId never reaches the transport");
+  assert.equal("dshSessionId" in transport[1], false, "the internal dshSessionId never reaches the transport");
+});

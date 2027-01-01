@@ -7,12 +7,20 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveMyFishActivation } from "../src/myfish/activation.mjs";
 import { createMyFishBroker, createBrokerClient } from "../src/myfish/access-view.mjs";
-import { canonicalCapturePayload, captureEventId, classifyCapture, isCanonicalCapture } from "../src/myfish/capture.mjs";
+import {
+  canonicalCaptureKey,
+  canonicalCapturePayload,
+  captureEventId,
+  captureEventType,
+  classifyCapture,
+  createCaptureDedup,
+  isCanonicalCapture,
+} from "../src/myfish/capture.mjs";
 
 const authority = () => ({
   currentOwner: () => ({ ok: true, owner_id: "10001", policy_epoch: 1 }),
@@ -319,6 +327,329 @@ test("a deferred assistant capture waits in the pending queue and is written onl
     assert.equal(JSON.parse(bodies.at(-1)).myfish_capture, undefined);
     await runtime.disposeAll();
   } finally {
+    if (previousDir === undefined) delete process.env.OPENVIKING_PENDING_DIR; else process.env.OPENVIKING_PENDING_DIR = previousDir;
+    if (previousDelay === undefined) delete process.env.OPENVIKING_DEFERRED_REPLAY_MS; else process.env.OPENVIKING_DEFERRED_REPLAY_MS = previousDelay;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function waitUntil(check, timeoutMs = 4000, intervalMs = 10) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  throw new Error("TIMEOUT");
+}
+
+function capabilityInner(result) {
+  const calls = [];
+  const bodies = [];
+  const inner = {
+    connected: true,
+    config: {},
+    async addMessage(sessionId, payload) {
+      calls.push(`message:${sessionId}`);
+      bodies.push(payload);
+      return { ok: true, status: 200, result: { ...result } };
+    },
+    async fetchJSON(path, init) {
+      calls.push(`fetch:${init?.method ?? "GET"}:${path}`);
+      bodies.push(String(init?.body ?? ""));
+      return { ok: true, status: 200, result: { ...result } };
+    },
+  };
+  return { inner, calls, bodies };
+}
+
+test("delivery_metadata writes require an explicit capability ack and log capability_mismatch without blocking text", async () => {
+  const payload = {
+    role: "user",
+    parts: [{ type: "text", text: "看这个文件" }],
+    delivery_metadata: { non_text_part_kinds: ["image", "file"] },
+  };
+  // Old OV server: the write succeeds but never acknowledges the capability → structured diagnostic, text stored.
+  const oldLogs = [];
+  const oldBroker = createMyFishBroker({
+    policy: {},
+    denyList: null,
+    authorizeCapture: () => true,
+    log: (stage, data) => oldLogs.push({ stage, data }),
+  });
+  const old = capabilityInner({});
+  const oldClient = createBrokerClient(oldBroker, old.inner);
+  const written = await oldClient.addMessage("sess-old", payload);
+  assert.equal(written.ok, true);
+  assert.deepEqual(old.calls, ["message:sess-old"]);
+  assert.equal(old.bodies[0].delivery_metadata.non_text_part_kinds.join(","), "image,file");
+  assert.equal(oldLogs.length, 1);
+  assert.equal(oldLogs[0].stage, "capability_mismatch");
+  assert.equal(oldLogs[0].data.capability, "delivery_metadata");
+  assert.equal(oldLogs[0].data.sessionId, "sess-old");
+  assert.equal(JSON.stringify(oldLogs[0]).includes("secret"), false);
+  // A plain text write (no delivery metadata) never triggers the diagnostic.
+  assert.equal((await oldClient.addMessage("sess-plain", { role: "user", parts: [{ type: "text", text: "普通" }] })).ok, true);
+  assert.equal(oldLogs.length, 1);
+
+  // Upgraded server: either acknowledgement flag confirms support → no mismatch.
+  for (const result of [{ delivery_metadata_saved: true }, { delivery_metadata_supported: true }]) {
+    const logs = [];
+    const broker = createMyFishBroker({
+      policy: {},
+      denyList: null,
+      authorizeCapture: () => true,
+      log: (stage, data) => logs.push({ stage, data }),
+    });
+    const upgraded = capabilityInner(result);
+    const response = await createBrokerClient(broker, upgraded.inner).addMessage("sess-new", payload);
+    assert.equal(response.ok, true);
+    assert.deepEqual(upgraded.calls, ["message:sess-new"]);
+    assert.equal(logs.length, 0);
+  }
+
+  // Replay path: the same check runs after a deferred capture write and still forwards delivery metadata.
+  const replayLogs = [];
+  const replayBroker = createMyFishBroker({
+    policy: {},
+    denyList: null,
+    captureReplay: () => ({ decision: "allow", text: "看这个文件" }),
+    log: (stage, data) => replayLogs.push({ stage, data }),
+  });
+  const replay = capabilityInner({});
+  const replayClient = createBrokerClient(replayBroker, replay.inner);
+  const body = JSON.stringify({
+    role: "assistant",
+    parts: [{ type: "text", text: "看这个文件" }],
+    delivery_metadata: { non_text_part_kinds: ["image"] },
+    myfish_capture: { message_id: "msg-meta", dsh_session_id: "dsh-1" },
+  });
+  const replayed = await replayClient.fetchJSON(
+    "/api/v1/sessions/ov-meta/messages",
+    { method: "POST", body },
+    { actorPeerId: "", ovSessionId: "ov-meta" },
+  );
+  assert.equal(replayed.ok, true);
+  assert.deepEqual(replay.calls, ["fetch:POST:/api/v1/sessions/ov-meta/messages"]);
+  assert.equal(JSON.parse(replay.bodies[0]).delivery_metadata.non_text_part_kinds[0], "image");
+  assert.equal(JSON.parse(replay.bodies[0]).myfish_capture, undefined);
+  assert.equal(replayLogs.length, 1);
+  assert.equal(replayLogs[0].stage, "capability_mismatch");
+  assert.equal(replayLogs[0].data.sessionId, "ov-meta");
+});
+
+test("defer → replay → same event re-arrival writes once; the persisted dedup survives a restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "myfish-canonical-dedup-"));
+  const previousDir = process.env.OPENVIKING_PENDING_DIR;
+  const previousDelay = process.env.OPENVIKING_DEFERRED_REPLAY_MS;
+  process.env.OPENVIKING_PENDING_DIR = join(dir, "pending");
+  process.env.OPENVIKING_DEFERRED_REPLAY_MS = "600000";
+  const dedupPath = join(dir, "state", "myfish-capture-dedup.json");
+  const scope = { kind: "scoped", allow_self: true, peer_ids: [] };
+  let sent = false;
+  const makeBroker = dedup => createMyFishBroker({
+    policy: {},
+    denyList: null,
+    authorizeCapture: (query) => {
+      if (query?.event === undefined) return true;
+      if (query.event?.type !== "assistant/message") return false;
+      if (!sent) return "defer";
+      const key = canonicalCaptureKey({
+        sessionId: query.sessionId,
+        eventType: captureEventType(query.event),
+        messageId: captureEventId(query.event),
+      });
+      return key !== null && !dedup.seen(key);
+    },
+    captureReplay: ({ payload, sessionId }) => {
+      const messageId = payload?.myfish_capture?.message_id;
+      const key = canonicalCaptureKey({
+        sessionId,
+        eventType: "assistant/message",
+        messageId: typeof messageId === "string" ? messageId : "",
+      });
+      if (key === null) return "deny";
+      if (!sent) return "pending";
+      dedup.seen(key);
+      return "allow";
+    },
+  });
+  const event = {
+    type: "assistant/message",
+    data: { message: { id: "msg-canonical", role: "assistant", content: [{ type: "text", text: "最终回复" }], source: { kind: "model" } } },
+  };
+  const pendingFiles = () => {
+    try { return readdirSync(process.env.OPENVIKING_PENDING_DIR).filter(name => name.endsWith(".json")); } catch { return []; }
+  };
+  const messagePosts = calls => calls.filter(call => (
+    /^fetch:POST:\/api\/v1\/sessions\/.*\/messages$/u.test(call) || call.startsWith("message:")
+  ));
+  const quiet = { debug() {}, warn() {}, error() {} };
+  try {
+    const { OpenVikingRuntime } = await import("../runtime.mjs");
+    const { resolveConfig } = await import("../config.mjs");
+    const dedup = createCaptureDedup({ persistPath: dedupPath });
+    const broker = makeBroker(dedup);
+    const { inner, calls } = innerRecording();
+    const runtime = new OpenVikingRuntime(
+      createBrokerClient(broker, inner),
+      resolveConfig({}),
+      quiet,
+      () => ({ peerId: "peer-1" }),
+      broker,
+      { resolveMemoryScope: () => scope },
+    );
+    runtime.capture({ id: "sess-canonical" }, event);
+    await waitUntil(() => pendingFiles().length === 1);
+    assert.equal(messagePosts(calls).length, 0, "a deferred capture does not write yet");
+    sent = true;
+    const summary = await runtime.replayPendingQueue({ consumeRetries: false });
+    assert.equal(summary.replayed, 1);
+    assert.equal(messagePosts(calls).length, 1, "the replay writes exactly once");
+    assert.equal(pendingFiles().length, 0);
+    // The same assistant event arrives again after the replay: the canonical key is already seen.
+    runtime.capture({ id: "sess-canonical" }, event);
+    await runtime.flush({ id: "sess-canonical" });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(messagePosts(calls).length, 1);
+    await runtime.disposeAll();
+
+    // A restarted process reloads the persisted dedup: the same event still does not write again.
+    const restartedDedup = createCaptureDedup({ persistPath: dedupPath });
+    const restartedBroker = makeBroker(restartedDedup);
+    const restarted = innerRecording();
+    const restartedRuntime = new OpenVikingRuntime(
+      createBrokerClient(restartedBroker, restarted.inner),
+      resolveConfig({}),
+      quiet,
+      () => ({ peerId: "peer-1" }),
+      restartedBroker,
+      { resolveMemoryScope: () => scope },
+    );
+    restartedRuntime.capture({ id: "sess-canonical" }, event);
+    await restartedRuntime.flush({ id: "sess-canonical" });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(messagePosts(restarted.calls).length, 0);
+    await restartedRuntime.disposeAll();
+  } finally {
+    if (previousDir === undefined) delete process.env.OPENVIKING_PENDING_DIR; else process.env.OPENVIKING_PENDING_DIR = previousDir;
+    if (previousDelay === undefined) delete process.env.OPENVIKING_DEFERRED_REPLAY_MS; else process.env.OPENVIKING_DEFERRED_REPLAY_MS = previousDelay;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("apply wires the canonical dedup, stable replay identity and persisted dedup across a restart (skipped without host deps)", async t => {
+  let plugin;
+  try {
+    plugin = await import("../index.mjs");
+  } catch (error) {
+    t.skip(`index.mjs host deps unavailable: ${error?.message ?? error}`);
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "myfish-apply-dedup-"));
+  const previousDir = process.env.OPENVIKING_PENDING_DIR;
+  const previousDelay = process.env.OPENVIKING_DEFERRED_REPLAY_MS;
+  process.env.OPENVIKING_PENDING_DIR = join(dir, "pending");
+  process.env.OPENVIKING_DEFERRED_REPLAY_MS = "600000";
+  const previousFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (url, init = {}) => {
+    requests.push({
+      url: String(url),
+      method: init.method ?? "GET",
+      body: typeof init.body === "string" ? init.body : null,
+    });
+    return new Response(JSON.stringify({ status: "ok", result: {} }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  let sent = false;
+  const scope = { kind: "scoped", allow_self: true, peer_ids: [] };
+  const authority = {
+    currentOwner: () => ({ ok: true, owner_id: "owner-1", policy_epoch: 1 }),
+    audienceOf: () => "owner_private",
+    sourceState: () => ({ denied: false, generation: 0, revision: null }),
+    sentReceipt: () => ({ ok: false, code: "RECEIPT_NOT_SENT" }),
+    memoryScopeOfSession: () => scope,
+    capturePayload: () => null,
+    canonicalSent: (event) => {
+      const id = event?.data?.message?.id ?? event?.data?.id;
+      if (id !== "msg-apply-dedup") return { ok: false, code: "SENT_UNBOUND" };
+      return sent ? { ok: true, intent_id: "intent-1", text: "最终回复" } : { ok: false, code: "RECEIPT_NOT_SENT" };
+    },
+  };
+  const boot = () => {
+    const provided = new Map();
+    const effects = [];
+    const ctx = {
+      logger: { info() {}, warn() {}, debug() {}, error() {} },
+      get: name => provided.get(name),
+      provide: (name, value) => provided.set(name, value),
+      effect: callback => effects.push(callback),
+      on() {},
+      plugin() {},
+    };
+    plugin.apply(ctx, {
+      endpoint: "http://ov.invalid",
+      apiKey: "test-key",
+      account: "default",
+      user: "owner",
+      authMode: "trusted",
+      myFish: { stateDir: join(dir, "state"), now: () => 1_000, authorityService: authority },
+    });
+    const runtime = provided.get("openvikingMemory");
+    return {
+      runtime,
+      async cleanup() {
+        runtime?.stopDrainer();
+        for (const callback of effects.reverse()) {
+          try {
+            const dispose = callback();
+            if (typeof dispose === "function") await dispose();
+          } catch { /* test cleanup */ }
+        }
+      },
+    };
+  };
+  const pendingFiles = () => {
+    try { return readdirSync(process.env.OPENVIKING_PENDING_DIR).filter(name => name.endsWith(".json")); } catch { return []; }
+  };
+  const messagePosts = () => requests.filter(request => (
+    request.method === "POST" && /\/api\/v1\/sessions\/[^/]+\/messages$/u.test(request.url)
+  ));
+  const event = {
+    type: "assistant/message",
+    data: { message: { id: "msg-apply-dedup", role: "assistant", content: [{ type: "text", text: "最终回复" }], source: { kind: "model" } } },
+  };
+  const session = { id: "sess-apply-dedup" };
+  try {
+    const first = boot();
+    assert.ok(first.runtime, "apply must provide the runtime");
+    first.runtime.capture(session, event);
+    await waitUntil(() => pendingFiles().length === 1);
+    assert.equal(messagePosts().length, 0, "the pending receipt defers the capture");
+    sent = true;
+    const summary = await first.runtime.replayPendingQueue({ consumeRetries: false });
+    assert.equal(summary.replayed, 1);
+    assert.equal(messagePosts().length, 1, "the deferred replay writes exactly once");
+    assert.equal(pendingFiles().length, 0);
+    // Same event arrives again in the same process: the canonical key is already seen.
+    first.runtime.capture(session, event);
+    await first.runtime.flush(session);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(messagePosts().length, 1);
+    await first.cleanup();
+
+    // Restart: a fresh apply reloads the persisted dedup from the state directory next to the pending queue.
+    const second = boot();
+    assert.ok(second.runtime, "apply must provide the runtime after restart");
+    second.runtime.capture(session, event);
+    await second.runtime.flush(session);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(messagePosts().length, 1, "a restarted process does not re-capture the same event");
+    await second.cleanup();
+  } finally {
+    globalThis.fetch = previousFetch;
     if (previousDir === undefined) delete process.env.OPENVIKING_PENDING_DIR; else process.env.OPENVIKING_PENDING_DIR = previousDir;
     if (previousDelay === undefined) delete process.env.OPENVIKING_DEFERRED_REPLAY_MS; else process.env.OPENVIKING_DEFERRED_REPLAY_MS = previousDelay;
     rmSync(dir, { recursive: true, force: true });
