@@ -14,7 +14,14 @@
  * them the gate fails closed: nothing is canonical.
  */
 
+import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
 const DEDUP_MAX = 4096;
+const DEDUP_FILE_NAME = "myfish-capture-dedup.json";
+const STATE_DIR_MODE = 0o700;
+const STATE_FILE_MODE = 0o600;
 
 /**
  * The DSH message id of one session event. User messages carry it on `data`; assistant messages carry the message
@@ -26,30 +33,95 @@ export function captureEventId(event) {
   return String(data?.message?.id ?? data?.id ?? event?.id ?? "");
 }
 
-/** Stable capture key: one source event contributes at most one canonical capture. */
-export function captureKey(sessionId, event) {
-  const id = captureEventId(event);
-  const type = typeof event?.type === "string" ? event.type : "unknown";
-  return `${sessionId}::${type}::${id}`;
+/**
+ * The canonical event type used in the capture key. Assistant/user messages carry a stable type derived from the
+ * role so the live capture and the deferred replay (which reconstructs a minimal assistant event) always agree;
+ * other events keep their own non-empty type. A missing type fails closed (empty), never "unknown".
+ */
+export function captureEventType(event) {
+  const role = event?.data?.message?.role ?? event?.data?.role;
+  if (role === "assistant") return "assistant/message";
+  if (role === "user") return "user/message";
+  return typeof event?.type === "string" && event.type !== "" ? event.type : "";
 }
 
-/** Bounded dedup set: old keys expire FIFO, but keys never "forget" a deny (see revocation). */
-export function createCaptureDedup(limit = DEDUP_MAX) {
+/**
+ * The ONE canonical dedup key for live capture and deferred replay: `${sessionId}::${eventType}::${messageId}`.
+ * Every component must be a non-empty stable identifier; a missing/`unknown` component returns null so callers
+ * fail closed instead of sharing an empty-prefix collision key.
+ */
+export function canonicalCaptureKey(input = {}) {
+  const { sessionId, eventType, messageId } = input ?? {};
+  const stable = (value) => typeof value === "string" && value.trim() !== "" && value !== "unknown";
+  if (!stable(sessionId) || !stable(eventType) || !stable(messageId)) return null;
+  return `${sessionId}::${eventType}::${messageId}`;
+}
+
+/**
+ * The durable dedup file sits in the plugin state directory next to the pending queue (`OPENVIKING_PENDING_DIR`
+ * sibling `state/`), so queue and capture-idempotency state survive the same restart.
+ */
+export function captureDedupPath(env = process.env) {
+  const pendingDir = typeof env?.OPENVIKING_PENDING_DIR === "string" && env.OPENVIKING_PENDING_DIR !== ""
+    ? env.OPENVIKING_PENDING_DIR
+    : join(homedir(), ".openviking", "pending");
+  return join(dirname(pendingDir), "state", DEDUP_FILE_NAME);
+}
+
+/**
+ * Bounded dedup set: old keys expire FIFO, but keys never "forget" a deny (see revocation).
+ * With `persistPath` the FIFO is loaded at startup and written atomically (tmp+rename, 0o600) after every change,
+ * so a restart cannot re-capture an event that was already stored.
+ */
+export function createCaptureDedup(options = {}) {
+  const { limit = DEDUP_MAX, persistPath = null } = typeof options === "number" ? { limit: options } : (options ?? {});
+  const max = Number.isSafeInteger(limit) && limit > 0 ? limit : DEDUP_MAX;
+  const path = typeof persistPath === "string" && persistPath !== "" ? persistPath : null;
   const seen = new Set();
   const order = [];
+  if (path !== null) {
+    try {
+      const raw = JSON.parse(readFileSync(path, "utf8"));
+      const keys = Array.isArray(raw) ? raw : (Array.isArray(raw?.keys) ? raw.keys : []);
+      for (const key of keys) {
+        if (typeof key !== "string" || key === "" || seen.has(key)) continue;
+        seen.add(key);
+        order.push(key);
+      }
+      while (order.length > max) seen.delete(order.shift());
+    } catch {
+      // A missing or unreadable dedup file starts empty: the gate never blocks capture on diagnostic state.
+    }
+  }
+  const persist = () => {
+    if (path === null) return;
+    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      mkdirSync(dirname(path), { recursive: true, mode: STATE_DIR_MODE });
+      writeFileSync(tmp, JSON.stringify(order), { encoding: "utf8", mode: STATE_FILE_MODE });
+      chmodSync(tmp, STATE_FILE_MODE);
+      renameSync(tmp, path);
+    } catch {
+      try { unlinkSync(tmp); } catch { /* best effort */ }
+    }
+  };
   return {
     seen(key) {
+      if (typeof key !== "string" || key === "") return false;
       if (seen.has(key)) return true;
       seen.add(key);
       order.push(key);
-      while (order.length > limit) {
-        const oldest = order.shift();
-        seen.delete(oldest);
+      while (order.length > max) {
+        seen.delete(order.shift());
       }
+      persist();
       return false;
     },
     forget(key) {
-      seen.delete(key);
+      if (!seen.delete(key)) return;
+      const index = order.indexOf(key);
+      if (index !== -1) order.splice(index, 1);
+      persist();
     },
     size: () => seen.size,
   };

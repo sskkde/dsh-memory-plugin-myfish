@@ -736,6 +736,9 @@ export class OpenVikingRuntime {
           // so no actor view may be inferred from the boot-time workspace peer).
           entryOptions: entry => ({
             dshSessionId: typeof entry?.dshSessionId === "string" ? entry.dshSessionId : "",
+            // Stable OV session id the entry was queued under: the replay dedup key and session path identity,
+            // never the actor peer id.
+            ovSessionId: typeof entry?.sessionId === "string" ? entry.sessionId : "",
             actorPeerId: "",
           }),
         }

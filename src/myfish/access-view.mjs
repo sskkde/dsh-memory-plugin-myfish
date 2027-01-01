@@ -118,6 +118,21 @@ function queryUriFromPath(path, expectedPath) {
   return uris.length === 1 ? uris[0] : null;
 }
 
+/**
+ * The stable OV session id of one session-messages write: the explicit transport option first, else the
+ * `/api/v1/sessions/:id/messages` path the replay was built from. Never the actor peer id (`""` / `"unknown"`).
+ */
+function replaySessionIdFor(options, path) {
+  if (typeof options?.ovSessionId === "string" && options.ovSessionId !== "") return options.ovSessionId;
+  const match = /^\/api\/v1\/sessions\/([^/]+)\/messages$/u.exec(typeof path === "string" ? path : "");
+  if (match === null) return "";
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return "";
+  }
+}
+
 function deleteUriFromPath(path) {
   if (typeof path !== "string") return null;
   const parts = path.split("?");
@@ -303,6 +318,9 @@ export function createMyFishBroker(options = {}) {
     /** Wire-facing deny check for direct client methods (addMessage/commit carry the session subject). */
     blocked: (query) => deny?.blocked?.(query) ?? false,
 
+    /** Structured diagnostics sink (capability mismatches); a no-op when the host wired none. */
+    log: typeof options.log === "function" ? options.log : () => {},
+
     /** Server-side permit acquisition (null when the admission feature is off). */
     permits,
   };
@@ -341,10 +359,39 @@ export function createBrokerClient(broker, inner) {
   /** Remove the internal DSH session id and audience roots before a request reaches the transport. */
   function withoutSessionBinding(options) {
     if (options === null || typeof options !== "object") return options;
-    if (!("dshSessionId" in options) && !("memoryRoots" in options)) return options;
-    const { dshSessionId: _dshSessionId, memoryRoots: _memoryRoots, ...rest } = options;
+    if (!("dshSessionId" in options) && !("memoryRoots" in options) && !("ovSessionId" in options)) return options;
+    const { dshSessionId: _dshSessionId, memoryRoots: _memoryRoots, ovSessionId: _ovSessionId, ...rest } = options;
     return rest;
   }
+  const brokerLog = (stage, data) => {
+    try {
+      broker?.log?.(stage, data);
+    } catch {
+      // Diagnostics never block or fail a capture write.
+    }
+  };
+  const carriesDeliveryMetadata = value => (
+    value !== null && typeof value === "object"
+    && value.delivery_metadata !== null && typeof value.delivery_metadata === "object"
+  );
+  const deliveryMetadataAcknowledged = response => (
+    response?.result?.delivery_metadata_saved === true
+    || response?.result?.delivery_metadata_supported === true
+  );
+  /**
+   * #106: an old OpenViking server accepts the body but silently drops `delivery_metadata`. After a successful
+   * write carrying it, require the explicit capability acknowledgement; without one log a structured
+   * `capability_mismatch` but never block/retry the plain text write.
+   */
+  const reportDeliveryMetadataCapability = (payload, response, sessionId) => {
+    if (!carriesDeliveryMetadata(payload) || response?.ok !== true) return;
+    if (deliveryMetadataAcknowledged(response)) return;
+    brokerLog("capability_mismatch", {
+      capability: "delivery_metadata",
+      sessionId: typeof sessionId === "string" ? sessionId : "",
+      status: Number(response?.status) || 0,
+    });
+  };
   // Status 0 is the queue's retryable class: the item stays pending and is re-checked later, unlike a closed denial.
   const refuseRetryable = (code) => ({ ok: false, status: 0, retryable: true, error: { code, message: `myfish broker deferred: ${code}`, details: { retryable: true } } });
   const guard = (kind, path, bytes, extra = {}, method = "GET") => {
@@ -379,7 +426,9 @@ export function createBrokerClient(broker, inner) {
       // upstream direct-write semantics are preserved (the runtime gate is the R4 path).
       if (broker.hasCapturePolicy && broker.authorizeCapture({ payload, sessionId }) !== true) return refuse("MYFISH_CAPTURE_NOT_CANONICAL");
       if (!guard("capture.write", `/api/v1/sessions/${sessionId}/messages`, bytes, { subject: sessionId }, "POST")) return refuse("MYFISH_VIEW_DENIED");
-      return inner.addMessage(sessionId, payload, actorPeerId);
+      const response = await inner.addMessage(sessionId, payload, actorPeerId);
+      reportDeliveryMetadataCapability(payload, response, sessionId);
+      return response;
     },
     async commitSession(sessionId, actorPeerId, options) {
       if (!guard("commit", `/api/v1/sessions/${sessionId}/commit`, 0, { subject: sessionId }, "POST")) return refuse("MYFISH_VIEW_DENIED");
@@ -400,6 +449,7 @@ export function createBrokerClient(broker, inner) {
       let body = typeof init?.body === "string" ? init.body : "";
       const method = typeof init?.method === "string" ? init.method : "GET";
       const subject = options?.actorPeerId ?? "unknown";
+      const replaySessionId = replaySessionIdFor(options, path);
       // Deferred assistant capture: the pending queue replays the payload through this path. Re-check the authority
       // (the Outbox receipt may have become `sent` since the event), strip the internal provenance, and only then guard
       // and forward. A still-pending item returns a retryable refusal so the queue keeps it instead of dropping or
@@ -408,7 +458,9 @@ export function createBrokerClient(broker, inner) {
         let parsed;
         try { parsed = JSON.parse(body); } catch { parsed = undefined; }
         if (parsed && typeof parsed === "object" && parsed.myfish_capture) {
-          const result = broker.captureReplay({ payload: parsed, sessionId: subject });
+          // The dedup/replay identity is the stable OV session id (explicit option or the messages path), never
+          // the actor peer id: `""`/`"unknown"` would collide every session's capture key.
+          const result = broker.captureReplay({ payload: parsed, sessionId: replaySessionId });
           // Backward compatible: legacy brokers answer "allow" / "pending" / "deny" strings; the multi-bubble
           // authority (docs #32) answers `{ decision: "allow", text }` with the aggregate of the actually sent bubbles.
           const decision = typeof result === "string" ? result : result?.decision;
@@ -461,7 +513,13 @@ export function createBrokerClient(broker, inner) {
       if (Object.keys(permitExtra).length > 0) {
         nextInit = { ...(nextInit ?? {}), headers: { ...(nextInit?.headers ?? {}), ...permitExtra } };
       }
-      return inner.fetchJSON(path, nextInit, withoutSessionBinding(options));
+      const response = await inner.fetchJSON(path, nextInit, withoutSessionBinding(options));
+      if (op === "capture.write") {
+        let written;
+        try { written = JSON.parse(body); } catch { written = undefined; }
+        reportDeliveryMetadataCapability(written, response, replaySessionId);
+      }
+      return response;
     },
 
     /**
